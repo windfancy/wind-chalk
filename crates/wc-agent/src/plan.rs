@@ -188,6 +188,59 @@ impl std::error::Error for PlanError {}
 pub const MAX_PLAN_NODES: usize = 12;
 
 /// 校验并规范化一份计划（trim 标题、去重依赖、检查图）。
+/// 去掉验收命令里多余的 shell 包装（如 `powershell -NoProfile -Command "..."`、`bash -c '...'`、
+/// `cmd /C "..."`）：验收命令会由当前平台 shell（Windows=PowerShell，Unix=bash）直接执行，
+/// 再包一层会导致外层引号展开、`$var` 被提前插值而静默失败。
+pub fn normalize_acceptance_command(command: &str) -> String {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let first_end = lower.find(char::is_whitespace).unwrap_or(lower.len());
+    let first = &lower[..first_end];
+    let shells = [
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+        "pwsh.exe",
+        "cmd",
+        "cmd.exe",
+        "bash",
+        "sh",
+        "zsh",
+    ];
+    if !shells.contains(&first) {
+        return trimmed.to_string();
+    }
+    let rest = &trimmed[first_end..];
+    let rest_lower = rest.to_ascii_lowercase();
+    let flag = [" -command ", " -c ", " /c ", " -lc "]
+        .iter()
+        .filter_map(|flag| rest_lower.find(flag).map(|pos| (pos, flag.len())))
+        .min_by_key(|(pos, _)| *pos);
+    let Some((pos, len)) = flag else {
+        return trimmed.to_string();
+    };
+    let after = rest[pos + len..].trim();
+    let chars: Vec<char> = after.chars().collect();
+    if chars.len() < 2 {
+        return trimmed.to_string();
+    }
+    let first_char = chars[0];
+    if (first_char != '"' && first_char != '\'') || chars[chars.len() - 1] != first_char {
+        return trimmed.to_string();
+    }
+    // 确认引号内没有提前闭合（简单校验：去掉转义引号后内部不应再出现裸引号）
+    let inner: String = chars[1..chars.len() - 1].iter().collect();
+    let unescaped = inner.replace("\\\"", "\"").replace("\\'", "'");
+    if unescaped.trim().is_empty() {
+        trimmed.to_string()
+    } else {
+        unescaped
+    }
+}
+
 pub fn parse_plan(mut plan: Plan, max_nodes: usize) -> Result<Plan, PlanError> {
     plan.objective = plan.objective.trim().to_string();
     if plan.objective.is_empty() {
@@ -207,6 +260,9 @@ pub fn parse_plan(mut plan: Plan, max_nodes: usize) -> Result<Plan, PlanError> {
     for node in &mut plan.nodes {
         node.node_key = node.node_key.trim().to_string();
         node.title = node.title.trim().to_string();
+        if let Some(Acceptance::Command { command, .. }) = &mut node.acceptance {
+            *command = normalize_acceptance_command(command);
+        }
         if node.node_key.is_empty() {
             return Err(PlanError::new("节点缺少 node_key/id"));
         }
@@ -360,6 +416,30 @@ impl Plan {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wrapper_acceptance_command_is_normalized() {
+        assert_eq!(
+            normalize_acceptance_command(
+                r#"powershell -NoProfile -Command "$p='E:/x/PROGRESS.md'; if (Test-Path $p) { exit 0 } else { exit 1 }"#
+            ),
+            "$p='E:/x/PROGRESS.md'; if (Test-Path $p) { exit 0 } else { exit 1 }"
+        );
+        assert_eq!(
+            normalize_acceptance_command("bash -lc 'echo ok && exit 0'"),
+            "echo ok && exit 0"
+        );
+        assert_eq!(
+            normalize_acceptance_command("cmd /C \"echo ok\""),
+            "echo ok"
+        );
+        // 原始命令 / powershell -File 不动
+        assert_eq!(normalize_acceptance_command("cargo test"), "cargo test");
+        assert_eq!(
+            normalize_acceptance_command("powershell -File check.ps1"),
+            "powershell -File check.ps1"
+        );
+    }
 
     fn ok_acceptance() -> Option<Acceptance> {
         Some(Acceptance::Command {

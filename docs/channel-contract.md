@@ -27,7 +27,7 @@
 | `task.created` | `task_id`（节点 key）、`title`、`kind`（work/check/…） |
 | `task.status` | `task_id`、`status`、`attempts` |
 | `instruction.issued` | `task_id`、`text`（给 executor 的指令） |
-| `plan.revised` | `plan_id`、`revision`、`reason` |
+| `revised` | `plan_id`、`revision`、`reason` |
 
 ## execution（执行）
 

@@ -1349,3 +1349,46 @@ pre.log-live {
 .tool-head .time {
   flex: 0 0 auto;
 }
+
+/* 会话执行进度与失败反馈（会话过程可见反馈） */
+.progress-panel {
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.28));
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin: 8px 0;
+  background: rgba(128, 128, 128, 0.06);
+  font-size: 12px;
+}
+.progress-title {
+  font-weight: 600;
+  margin-bottom: 6px;
+  opacity: 0.85;
+}
+.progress-row {
+  display: flex;
+  gap: 8px;
+  padding: 2px 0;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.progress-time {
+  opacity: 0.6;
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+.progress-row.ok { color: var(--ok, #2e7d32); }
+.progress-row.warn { color: var(--warn, #b26a00); }
+.progress-row.bad { color: var(--bad, #c62828); }
+.progress-feedback {
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: 6px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.progress-feedback.bad {
+  border: 1px solid var(--bad, #c62828);
+  color: var(--bad, #c62828);
+  background: rgba(198, 40, 40, 0.08);
+}

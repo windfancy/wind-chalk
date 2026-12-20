@@ -183,10 +183,13 @@ async fn evaluate_command(
     stdout_contains: Option<&str>,
 ) -> EvaluationOutcome {
     // 验收命令也走风险门（与模型发起的 bash/powershell 完全同一条路）。
+    // 若 planner 把命令又包了一层 shell（powershell -Command "..." 等），先剥掉再交给平台 shell，
+    // 否则外层会提前展开 $var 导致命令静默失败。
+    let normalized = crate::plan::normalize_acceptance_command(command);
     let tool_name = if cfg!(windows) { "powershell" } else { "bash" };
     let outcome = ctx
         .tools
-        .call(tool_name, &ctx.tool_ctx, json!({ "command": command }))
+        .call(tool_name, &ctx.tool_ctx, json!({ "command": normalized }))
         .await;
 
     match outcome.status {
@@ -235,13 +238,33 @@ async fn evaluate_command(
 
     let reason = if passed {
         format!("命令退出码 {} 符合预期", expect_exit)
-    } else if exit_code != Some(expect_exit) {
-        format!("命令退出码 {:?} 与期望的 {} 不符", exit_code, expect_exit)
     } else {
-        format!(
-            "退出码符合，但输出里没有找到期望子串 {:?}",
-            stdout_contains.unwrap_or("")
-        )
+        let base = if exit_code != Some(expect_exit) {
+            format!(
+                "命令退出码 {} 与期望的 {} 不符",
+                exit_code
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "未知".to_string()),
+                expect_exit
+            )
+        } else {
+            format!(
+                "退出码符合，但输出里没有找到期望子串 {:?}",
+                stdout_contains.unwrap_or("")
+            )
+        };
+        let excerpt: String = outcome
+            .output
+            .replace(['\n', '\r'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let excerpt: String = excerpt.chars().take(300).collect();
+        if excerpt.is_empty() {
+            base
+        } else {
+            format!("{base}；输出摘要：{excerpt}")
+        }
     };
 
     let mut verdict = Verdict::deterministic(&ctx.criterion_id, passed, reason);
@@ -252,7 +275,8 @@ async fn evaluate_command(
         bytes: outcome.output.clone().into_bytes(),
         mime: Some("text/plain".to_string()),
         meta: json!({
-            "command": command,
+            "command": normalized,
+            "original_command": command,
             "expect_exit": expect_exit,
             "exit_code": exit_code,
             "stdout_contains": stdout_contains,
@@ -523,6 +547,26 @@ mod tests {
             bindings,
             Some("judge".into()),
         ))
+    }
+
+    #[tokio::test]
+    async fn wrapped_command_acceptance_is_unwrapped_and_passes() {
+        let (_dir, tool_ctx) = temp_ctx();
+        let ctx = EvalContext::new("C1", tools(RiskLevel::Medium), tool_ctx);
+        let command = if cfg!(windows) {
+            r#"powershell -NoProfile -Command "Write-Output 'wrapped-ok'"#
+        } else {
+            "bash -c 'echo wrapped-ok'"
+        };
+        let acceptance = Acceptance::Command {
+            command: command.into(),
+            expect_exit: 0,
+            stdout_contains: Some("wrapped-ok".into()),
+        };
+        let outcome = evaluate_acceptance(&acceptance, &ctx).await;
+        assert!(outcome.verdict.passed, "{}", outcome.verdict.reason);
+        let evidence = outcome.evidence.expect("应产出证据");
+        assert_eq!(evidence.meta["original_command"], command);
     }
 
     #[tokio::test]

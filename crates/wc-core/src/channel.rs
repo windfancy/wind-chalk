@@ -55,7 +55,7 @@ pub const KNOWN_KINDS: &[(&str, &str)] = &[
     ("plan", "task.created"),
     ("plan", "task.status"),
     ("plan", "instruction.issued"),
-    ("plan", "plan.revised"),
+    ("plan", "revised"),
     ("execution", "tool.call"),
     ("execution", "tool.result"),
     ("execution", "subagent.spawned"),

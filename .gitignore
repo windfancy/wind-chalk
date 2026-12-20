@@ -2,3 +2,5 @@
 Cargo.lock.bak
 **/*.rs.bk
 *.log
+test_out.txt
+clippy.txt

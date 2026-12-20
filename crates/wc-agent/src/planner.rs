@@ -23,7 +23,11 @@ pub const PLANNER_SYSTEM_PROMPT: &str = "\
 2. 每个节点都必须有 `acceptance`（验收标准），不能省略：
    - work 节点：可用 `{\"kind\":\"artifact\",\"path\":\"相对路径\",\"min_bytes\":1}`（产物文件）、\
 `{\"kind\":\"command\",\"command\":\"命令\",\"expect_exit\":0}`（命令可过）或 `{\"kind\":\"manual\",\"text\":\"人工/评审验收要点\"}`；
-   - check 节点：必须是可判定的 `command` 或 `artifact`。
+   - check 节点：必须是可判定的 `command` 或 `artifact`；
+   - `acceptance.command` 会由当前平台 shell 直接执行（Windows=PowerShell，Unix=bash）：写**原始命令体**，\
+     不要再包一层 `powershell -Command '...'` / `bash -c '...'` / `cmd /C '...'`（会导致引号提前展开而失败）；\
+     优先跨平台简单命令（如 `cargo test`、`node scripts/x.mjs`、`Test-Path out.txt`），复杂校验先写脚本文件再调用；\
+     避免依赖中文关键字匹配（控制台编码可能不一致），尽量匹配 ASCII 关键字或用 `-Encoding UTF8`。
 3. `id` 简短唯一（如 T1/T2/C1）；`depends_on` 只能引用其他节点 id，不得成环；至少有一个最终的 check 节点覆盖核心验收条件。
 4. `title` 写清要做什么（动词开头）；有把握时给 `tool_hint`（优先用可用工具列表里的工具名）。
 5. 若给出会话背景/记忆，必须结合它避开已完成或已知不可行的工作，不要重复规划。

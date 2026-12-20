@@ -2138,6 +2138,18 @@ async fn finalize(
 ) -> RunOutcome {
     // 失败/超时等非正常结束 → 记录执行错误情报，供后续模型/用户排查。
     if let Some(error) = &error {
+        let summary: String = error.chars().take(600).collect();
+        publish(
+            spec,
+            Channel::System,
+            "notice",
+            "run_manager",
+            json!({
+                "code": "run.failed",
+                "text": format!("运行结束（{status}）：{summary}"),
+                "level": "error",
+            }),
+        );
         board_finding(
             spec,
             "execution_error",
@@ -3366,7 +3378,7 @@ async fn execute_plan(
         } else {
             let next_attempt = attempts_now + 1;
             state.attempts.insert(node.node_key.clone(), next_attempt);
-            if next_attempt < MAX_NODE_ATTEMPTS {
+            if next_attempt < MAX_NODE_ATTEMPTS && node.kind != NodeKind::Check {
                 publish(
                     &spec,
                     Channel::Eval,
@@ -3433,6 +3445,14 @@ async fn execute_plan(
                 state
                     .statuses
                     .insert(node.node_key.clone(), NodeStatus::Failed);
+                let reason = verdict_value["reason"].as_str().unwrap_or("未知原因");
+                tracing::warn!(
+                    session = %spec.session_id,
+                    node = %node.node_key,
+                    reason = %reason,
+                    attempt = next_attempt,
+                    "计划节点验收失败"
+                );
                 let _ = spec
                     .store
                     .set_node_status(
@@ -3443,6 +3463,20 @@ async fn execute_plan(
                         Some(next_attempt),
                     )
                     .await;
+                publish(
+                    &spec,
+                    Channel::Eval,
+                    "feedback",
+                    "evaluation_manager",
+                    json!({
+                        "target": "plan",
+                        "ref_task_id": node.node_key,
+                        "text": format!(
+                            "节点 {} 验收未通过（已终止）：{}",
+                            node.node_key, reason
+                        ),
+                    }),
+                );
                 publish(
                     &spec,
                     Channel::Plan,
