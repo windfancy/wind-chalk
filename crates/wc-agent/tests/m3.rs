@@ -653,8 +653,16 @@ async fn failing_check_retries_once_then_marks_node_failed_and_run_failed() {
     assert_eq!(status, "failed");
     assert_eq!(attempts, 2);
 
-    // 一次反馈 + goal.outcome unmet
-    assert_eq!(rig.channel_store.count("feedback"), 1);
+    // 重试反馈 + 最终失败反馈（已终止）+ goal.outcome unmet
+    assert_eq!(rig.channel_store.count("feedback"), 2);
+    let feedbacks = rig.channel_store.with_kind("feedback");
+    assert!(
+        feedbacks.iter().any(|message| message.payload["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("已终止")),
+        "最终失败也要有明确反馈：{feedbacks:?}"
+    );
     let outcome_event = rig.channel_store.with_kind("goal.outcome");
     assert_eq!(outcome_event[0].payload["outcome"], "unmet");
     assert_eq!(agent_store.status().as_deref(), Some("failed"));
