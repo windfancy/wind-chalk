@@ -4,3 +4,4 @@ Cargo.lock.bak
 *.log
 test_out.txt
 clippy.txt
+build_out.txt
