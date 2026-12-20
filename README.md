@@ -112,4 +112,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\backup.ps1          
 
 ## 许可
 
-本项目自有代码见仓库许可；第三方依赖许可见 `NOTICE.md`。未包含任何 AGPL 代码（`scripts/check-license.ps1` 检查）。
+本项目自有代码采用 [MIT License](LICENSE)。第三方依赖许可见 `NOTICE.md`。未包含任何 AGPL 代码（`scripts/check-license.ps1` 检查）。

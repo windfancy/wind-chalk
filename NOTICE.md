@@ -1,6 +1,6 @@
 # NOTICE —— 第三方依赖与许可
 
-wind-chalk 自有代码的许可见仓库根（若未单独声明，按项目约定处理）。本项目**不包含**任何 AGPL-3.0 代码
+wind-chalk 自有代码采用 MIT License（见根目录 `LICENSE`）。本项目**不包含**任何 AGPL-3.0 代码
 （如 artex 系项目）；`scripts/check-license.ps1` 会扫描 `crates/`、`src/`、`web/` 里的禁止特征串。
 
 下面列出 `Cargo.toml` 直接依赖及其常见许可（均来自 crates.io 上的公开元数据；完整传递依赖清单以 `Cargo.lock` 与各自 crate 的
