@@ -1,0 +1,13 @@
+[package]
+name = "wc-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "领域类型与纯逻辑数据：ID、通道信封、错误码、启动引导配置（无 IO/网络/数据库依赖）"
+
+[dependencies]
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true

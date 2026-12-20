@@ -1,0 +1,25 @@
+[package]
+name = "wc-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "管理器与策略（M1：ExecutionManager 最小版 + RunManager 单循环 + 通道事件）"
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+wc-channel = { path = "../wc-channel" }
+wc-core = { path = "../wc-core" }
+wc-llm = { path = "../wc-llm" }
+wc-tools = { path = "../wc-tools" }
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true

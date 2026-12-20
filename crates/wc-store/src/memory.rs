@@ -1,0 +1,484 @@
+//! 记忆存储（M5，§6.1 `memory_entries` 表）：三层（session / daily / long_term）的统一 CRUD。
+//!
+//! 表在 `0001_init.sql` 里已存在，无需迁移。语义约束（一条事实只住一个库）由服务层用
+//! [`normalize_memory_text`] + [`SqliteStore::find_similar_memory`] 实现，这里只提供原子读写。
+
+use rusqlite::{OptionalExtension, params};
+
+use crate::{Result, SqliteStore};
+
+/// 一行记忆（对应 `memory_entries`）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryRow {
+    pub id: String,
+    /// `session` / `daily` / `long_term`
+    pub scope: String,
+    pub session_id: Option<String>,
+    pub day: Option<String>,
+    pub layer: Option<String>,
+    pub kind: String,
+    pub text: String,
+    pub entity: Option<String>,
+    pub aliases_json: Option<String>,
+    pub relation_json: Option<String>,
+    /// `candidate` / `accepted` / `rejected`
+    pub status: String,
+    pub source_json: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 新建一行记忆。
+#[derive(Debug, Clone)]
+pub struct NewMemory {
+    pub id: String,
+    pub scope: String,
+    pub session_id: Option<String>,
+    pub day: Option<String>,
+    pub layer: Option<String>,
+    pub kind: String,
+    pub text: String,
+    pub entity: Option<String>,
+    pub aliases_json: Option<String>,
+    pub relation_json: Option<String>,
+    pub status: String,
+    pub source_json: Option<String>,
+}
+
+/// 列表过滤条件。
+#[derive(Debug, Clone, Default)]
+pub struct MemoryFilter {
+    pub scope: Option<String>,
+    pub status: Option<String>,
+    pub session_id: Option<String>,
+    pub day: Option<String>,
+    pub kind: Option<String>,
+    /// 文本/实体模糊搜索（`LIKE %q%`）。
+    pub query: Option<String>,
+    pub limit: usize,
+}
+
+/// 去重用的文本标准化：去首尾空白、折叠内部空白、小写。
+pub fn normalize_memory_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+impl SqliteStore {
+    /// 插入一行记忆。
+    pub async fn insert_memory(&self, input: NewMemory) -> Result<MemoryRow> {
+        let now = wc_core::clock::now_rfc3339();
+        let row = MemoryRow {
+            id: input.id,
+            scope: input.scope,
+            session_id: input.session_id,
+            day: input.day,
+            layer: input.layer,
+            kind: input.kind,
+            text: input.text,
+            entity: input.entity,
+            aliases_json: input.aliases_json,
+            relation_json: input.relation_json,
+            status: input.status,
+            source_json: input.source_json,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let cloned = row.clone();
+        self.db()
+            .run(move |conn| {
+                conn.execute(
+                    "INSERT INTO memory_entries(id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    params![
+                        cloned.id,
+                        cloned.scope,
+                        cloned.session_id,
+                        cloned.day,
+                        cloned.layer,
+                        cloned.kind,
+                        cloned.text,
+                        cloned.entity,
+                        cloned.aliases_json,
+                        cloned.relation_json,
+                        cloned.status,
+                        cloned.source_json,
+                        cloned.created_at,
+                        cloned.updated_at
+                    ],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(row)
+    }
+
+    /// 按条件列记忆（新的在前）。
+    pub async fn list_memory(&self, filter: MemoryFilter) -> Result<Vec<MemoryRow>> {
+        let limit = if filter.limit == 0 {
+            200
+        } else {
+            filter.limit.min(1000)
+        } as i64;
+        self.db()
+            .run(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, created_at, updated_at
+                     FROM memory_entries
+                     WHERE (?1 IS NULL OR scope = ?1)
+                       AND (?2 IS NULL OR status = ?2)
+                       AND (?3 IS NULL OR session_id = ?3)
+                       AND (?4 IS NULL OR day = ?4)
+                       AND (?5 IS NULL OR kind = ?5)
+                       AND (?6 IS NULL OR text LIKE ?6 ESCAPE '\\' OR IFNULL(entity, '') LIKE ?6 ESCAPE '\\' OR IFNULL(aliases_json, '') LIKE ?6 ESCAPE '\\')
+                     ORDER BY updated_at DESC, id DESC
+                     LIMIT ?7",
+                )?;
+                let query_pattern = filter.query.as_ref().map(|q| {
+                    format!(
+                        "%{}%",
+                        q.replace('\\', "\\\\")
+                            .replace('%', "\\%")
+                            .replace('_', "\\_")
+                    )
+                });
+                let rows = statement.query_map(
+                    params![
+                        filter.scope,
+                        filter.status,
+                        filter.session_id,
+                        filter.day,
+                        filter.kind,
+                        query_pattern,
+                        limit
+                    ],
+                    row_to_memory,
+                )?;
+                let mut list = Vec::new();
+                for row in rows {
+                    list.push(row?);
+                }
+                Ok(list)
+            })
+            .await
+    }
+
+    /// 取一行记忆。
+    pub async fn get_memory(&self, id: &str) -> Result<Option<MemoryRow>> {
+        let id = id.to_string();
+        self.db()
+            .run(move |conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, created_at, updated_at
+                         FROM memory_entries WHERE id = ?1",
+                        params![id],
+                        row_to_memory,
+                    )
+                    .optional()?)
+            })
+            .await
+    }
+
+    /// 找「同一句」（标准化后相同）且未 rejected 的条目；`exclude_id` 排除自己。
+    pub async fn find_similar_memory(
+        &self,
+        normalized_text: &str,
+        exclude_id: Option<&str>,
+    ) -> Result<Vec<MemoryRow>> {
+        let normalized = normalized_text.to_string();
+        let exclude = exclude_id.map(str::to_string);
+        self.db()
+            .run(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, created_at, updated_at
+                     FROM memory_entries WHERE status != 'rejected'",
+                )?;
+                let rows = statement.query_map([], row_to_memory)?;
+                let mut hits = Vec::new();
+                for row in rows {
+                    let row = row?;
+                    if exclude.as_deref() == Some(row.id.as_str()) {
+                        continue;
+                    }
+                    if row.kind.ends_with("_summary") {
+                        continue; // 摘要行不是事实，不参与去重
+                    }
+                    if normalize_memory_text(&row.text) == normalized {
+                        hits.push(row);
+                    }
+                }
+                Ok(hits)
+            })
+            .await
+    }
+
+    /// 找最近被拒绝过的同一句（TTL 内不再重复抽为候选）；`min_updated_ms` 为截止时间。
+    pub async fn find_rejected_similar_memory(
+        &self,
+        normalized_text: &str,
+        min_updated_ms: u64,
+    ) -> Result<Option<MemoryRow>> {
+        let normalized = normalized_text.to_string();
+        self.db()
+            .run(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, created_at, updated_at
+                     FROM memory_entries WHERE status = 'rejected' ORDER BY updated_at DESC",
+                )?;
+                let rows = statement.query_map([], row_to_memory)?;
+                for row in rows {
+                    let row = row?;
+                    if row.kind.ends_with("_summary") {
+                        continue;
+                    }
+                    if let Some(updated) = wc_core::clock::parse_rfc3339_ms(&row.updated_at)
+                        && updated < min_updated_ms
+                    {
+                        continue;
+                    }
+                    if normalize_memory_text(&row.text) == normalized {
+                        return Ok(Some(row));
+                    }
+                }
+                Ok(None)
+            })
+            .await
+    }
+
+    /// 更新条目正文/类型/实体字段（不改 scope）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_memory_content(
+        &self,
+        id: &str,
+        text: &str,
+        kind: &str,
+        entity: Option<&str>,
+        aliases_json: Option<&str>,
+        relation_json: Option<&str>,
+        status: &str,
+    ) -> Result<bool> {
+        let id = id.to_string();
+        let text = text.to_string();
+        let kind = kind.to_string();
+        let entity = entity.map(str::to_string);
+        let aliases_json = aliases_json.map(str::to_string);
+        let relation_json = relation_json.map(str::to_string);
+        let status = status.to_string();
+        let now = wc_core::clock::now_rfc3339();
+        self.db()
+            .run(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE memory_entries
+                     SET text = ?2, kind = ?3, entity = ?4, aliases_json = ?5, relation_json = ?6, status = ?7, updated_at = ?8
+                     WHERE id = ?1",
+                    params![id, text, kind, entity, aliases_json, relation_json, status, now],
+                )?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
+    /// 只改状态（accept / reject）。
+    pub async fn set_memory_status(&self, id: &str, status: &str) -> Result<bool> {
+        let id = id.to_string();
+        let status = status.to_string();
+        let now = wc_core::clock::now_rfc3339();
+        self.db()
+            .run(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE memory_entries SET status = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, status, now],
+                )?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
+    /// 换库（改 scope / session_id / day / status）。
+    pub async fn move_memory(
+        &self,
+        id: &str,
+        scope: &str,
+        session_id: Option<&str>,
+        day: Option<&str>,
+        status: &str,
+    ) -> Result<bool> {
+        let id = id.to_string();
+        let scope = scope.to_string();
+        let session_id = session_id.map(str::to_string);
+        let day = day.map(str::to_string);
+        let status = status.to_string();
+        let now = wc_core::clock::now_rfc3339();
+        self.db()
+            .run(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE memory_entries
+                     SET scope = ?2, session_id = ?3, day = ?4, status = ?5, updated_at = ?6
+                     WHERE id = ?1",
+                    params![id, scope, session_id, day, status, now],
+                )?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
+    /// 删除一行记忆。
+    pub async fn delete_memory(&self, id: &str) -> Result<bool> {
+        let id = id.to_string();
+        self.db()
+            .run(move |conn| {
+                let changed =
+                    conn.execute("DELETE FROM memory_entries WHERE id = ?1", params![id])?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
+    /// 合并写入 L1 会话摘要（同 session 只留一行；`text` 为完整摘要，直接替换）。
+    pub async fn upsert_session_summary(
+        &self,
+        session_id: &str,
+        day: &str,
+        text: &str,
+        source_json: Option<&str>,
+    ) -> Result<MemoryRow> {
+        let existing = self
+            .list_memory(MemoryFilter {
+                scope: Some("session".into()),
+                session_id: Some(session_id.to_string()),
+                kind: Some("session_summary".into()),
+                limit: 1,
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .next();
+        if let Some(row) = existing {
+            let _ = self
+                .update_memory_content(
+                    &row.id,
+                    text,
+                    "session_summary",
+                    None,
+                    None,
+                    None,
+                    "accepted",
+                )
+                .await?;
+            let mut updated = row;
+            updated.text = text.to_string();
+            updated.status = "accepted".to_string();
+            return Ok(updated);
+        }
+        self.insert_memory(NewMemory {
+            id: wc_core::ids::new_id("mem"),
+            scope: "session".into(),
+            session_id: Some(session_id.to_string()),
+            day: Some(day.to_string()),
+            layer: Some("l1".into()),
+            kind: "session_summary".into(),
+            text: text.to_string(),
+            entity: None,
+            aliases_json: None,
+            relation_json: None,
+            status: "accepted".into(),
+            source_json: source_json
+                .map(str::to_string)
+                .or_else(|| Some("{}".into())),
+        })
+        .await
+    }
+
+    /// 合并写入 L2 日摘要（同 day 只留一行；按行去重合并）。
+    pub async fn upsert_daily_summary(
+        &self,
+        day: &str,
+        incoming_lines: &str,
+        source_json: Option<&str>,
+    ) -> Result<MemoryRow> {
+        let existing = self
+            .list_memory(MemoryFilter {
+                scope: Some("daily".into()),
+                day: Some(day.to_string()),
+                kind: Some("daily_summary".into()),
+                limit: 1,
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .next();
+        if let Some(row) = existing {
+            let merged = merge_summary_lines(&row.text, incoming_lines);
+            let _ = self
+                .update_memory_content(
+                    &row.id,
+                    &merged,
+                    "daily_summary",
+                    None,
+                    None,
+                    None,
+                    "accepted",
+                )
+                .await?;
+            let mut updated = row;
+            updated.text = merged;
+            updated.status = "accepted".to_string();
+            return Ok(updated);
+        }
+        self.insert_memory(NewMemory {
+            id: wc_core::ids::new_id("mem"),
+            scope: "daily".into(),
+            session_id: None,
+            day: Some(day.to_string()),
+            layer: Some("l2".into()),
+            kind: "daily_summary".into(),
+            text: incoming_lines.to_string(),
+            entity: None,
+            aliases_json: None,
+            relation_json: None,
+            status: "accepted".into(),
+            source_json: source_json
+                .map(str::to_string)
+                .or_else(|| Some("{}".into())),
+        })
+        .await
+    }
+}
+
+/// 按行去重合并（保序）。
+pub fn merge_summary_lines(existing: &str, incoming: &str) -> String {
+    let mut lines: Vec<String> = existing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    for line in incoming.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !lines.iter().any(|item| item == line) {
+            lines.push(line.to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
+    Ok(MemoryRow {
+        id: row.get(0)?,
+        scope: row.get(1)?,
+        session_id: row.get(2)?,
+        day: row.get(3)?,
+        layer: row.get(4)?,
+        kind: row.get(5)?,
+        text: row.get(6)?,
+        entity: row.get(7)?,
+        aliases_json: row.get(8)?,
+        relation_json: row.get(9)?,
+        status: row.get(10)?,
+        source_json: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}

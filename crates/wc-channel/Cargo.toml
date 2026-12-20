@@ -1,0 +1,14 @@
+[package]
+name = "wc-channel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "共享数据通道：发布/订阅总线、取号与幂等骨架、游标（持久化通过注入的 ChannelStore）"
+
+[dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+wc-core = { path = "../wc-core" }

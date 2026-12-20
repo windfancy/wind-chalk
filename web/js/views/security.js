@@ -1,0 +1,375 @@
+/* 审批与安全页：
+ * - 通用：风险上限 / 审批超时
+ * - 风险与审批规则：列表式管理（审批规则 / 硬拒规则），可手动添加、删除，写入前由后端严格校验
+ * - 循环检测与升级
+ * - 工作空间（项目目录）信任
+ */
+
+import { api } from "../api.js";
+import { renderSettingsSections } from "./settings_form.js";
+import { describeError, el, pickServerPath, preparePage, showNotice } from "./ui.js";
+
+const RULE_KINDS = [
+  { value: "string", label: "包含文本（string）" },
+  { value: "regex", label: "正则（regex）" },
+  { value: "argv_prefix", label: "命令前缀（argv_prefix）" },
+];
+
+export function mountSecurity(root) {
+  const container = preparePage(
+    root,
+    "审批与安全",
+    "工具审批门：通用风险上限与超时；审批规则 / 硬拒规则以列表管理并可手动添加；循环检测与升级；以及工作空间（项目目录）信任。",
+  );
+
+  // 1) 通用设置
+  renderSettingsSections(container, [
+    {
+      title: "风险与审批（通用）",
+      hint: "高于风险上限的工具调用、或命中审批规则的调用会挂起等人工批准；逐工具策略在「工具」页卡片设置；硬拒规则命中直接拒绝（不进审批）。",
+      prefixes: [
+        "tools.allow_risk",
+        "tools.approval_timeout",
+        "tools.turbo",
+        "tools.target_scope",
+        "tools.target_scope_mode",
+      ],
+    },
+  ]);
+
+  // 2) 规则列表：审批规则 + 硬拒规则
+  mountApprovalHistoryCard(container);
+  mountRulesCard(container, {
+    key: "tools.approval_rules",
+    title: "审批规则（命中 → 挂起等人工批准）",
+    hint: "列表式管理：每条规则有 id、匹配方式（包含文本 / 正则 / 命令前缀 argv）与理由。命中后审批通道会显示规则 id 与理由。",
+    idPrefix: "approve",
+  });
+  mountRulesCard(container, {
+    key: "tools.deny_rules",
+    title: "硬拒规则（命中 → 直接拒绝）",
+    hint: "硬拒规则优先于一切审批与逐工具策略，不进审批流程。默认包含保护性规则（如 deny-rm-root）。",
+    idPrefix: "deny",
+  });
+
+  // 3) 循环检测与升级
+  renderSettingsSections(container, [
+    {
+      title: "循环检测与升级",
+      hint: "同签名同结果连续重复达到阈值时触发 loop.on_repeat；工具参数连续解析失败达到阈值时按 escalation.target 升级（默认暂停等人工，不外发）。",
+      prefixes: ["loop.", "escalation."],
+    },
+  ]);
+
+  mountTrustCard(container);
+  return () => {};
+}
+
+/// 把一条规则条目格式化成可读文本。
+function describeRule(entry) {
+  const rule = entry?.rule ?? {};
+  switch (rule.kind) {
+    case "string":
+      return `包含文本：${rule.pattern ?? ""}`;
+    case "regex":
+      return `正则：${rule.pattern ?? ""}`;
+    case "argv_prefix":
+      return `命令前缀：${(rule.argv ?? []).join(" ")}`;
+    default:
+      return JSON.stringify(rule);
+  }
+}
+
+function mountRulesCard(container, options) {
+  const card = el("section", "card");
+  card.append(el("h3", null, options.title));
+  card.append(el("p", "hint", options.hint));
+
+  const list = el("div", "rule-list");
+  const notice = el("div");
+  card.append(list, notice);
+
+  // 添加规则表单
+  const form = el("form", "form-grid");
+  const idField = el("label", "field");
+  const idInput = document.createElement("input");
+  idInput.type = "text";
+  idInput.placeholder = `${options.idPrefix}-custom-1`;
+  idField.append(el("span", null, "规则 id"), idInput);
+
+  const kindField = el("label", "field");
+  const kindSelect = document.createElement("select");
+  for (const item of RULE_KINDS) {
+    const option = document.createElement("option");
+    option.value = item.value;
+    option.textContent = item.label;
+    kindSelect.append(option);
+  }
+  kindField.append(el("span", null, "匹配方式"), kindSelect);
+
+  const patternField = el("label", "field wide");
+  const patternInput = document.createElement("input");
+  patternInput.type = "text";
+  patternInput.placeholder = "要匹配的文本 / 正则表达式（argv_prefix 模式用空格分隔命令与参数）";
+  patternField.append(el("span", null, "匹配内容"), patternInput);
+
+  const reasonField = el("label", "field wide");
+  const reasonInput = document.createElement("input");
+  reasonInput.type = "text";
+  reasonInput.placeholder = "理由（会显示在审批提示里）";
+  reasonField.append(el("span", null, "理由（可选）"), reasonInput);
+
+  const actions = el("div", "form-actions");
+  const addButton = el("button", "primary", "＋ 添加规则");
+  addButton.type = "submit";
+  actions.append(addButton);
+  form.append(idField, kindField, patternField, reasonField, actions);
+  card.append(form);
+  container.append(card);
+
+  let rules = [];
+
+  function renderRules() {
+    list.textContent = "";
+    if (rules.length === 0) {
+      list.append(el("div", "hint", "还没有规则（可点击下方表单添加）"));
+      return;
+    }
+    for (const entry of rules) {
+      const row = el("div", "rule-row");
+      const main = el("div", "rule-main");
+      const head = el("div", "rule-head");
+      head.append(el("strong", null, entry.id || "(无 id)"));
+      head.append(el("span", "badge", entry.rule?.kind ?? "?"));
+      main.append(head);
+      main.append(el("div", "rule-detail", describeRule(entry)));
+      if (entry.reason) {
+        main.append(el("div", "hint", `理由：${entry.reason}`));
+      }
+      const remove = el("button", "danger", "删除");
+      remove.type = "button";
+      remove.addEventListener("click", () => saveRules(rules.filter((item) => item !== entry), `已删除规则 ${entry.id}`));
+      row.append(main, remove);
+      list.append(row);
+    }
+  }
+
+  async function loadRules() {
+    try {
+      const payload = await api.settings();
+      const spec = (payload.items ?? []).find((item) => item.key === options.key);
+      const raw = spec?.value ?? "[]";
+      try {
+        const parsed = JSON.parse(raw);
+        rules = Array.isArray(parsed) ? parsed : [];
+      } catch {
+        rules = [];
+        showNotice(notice, "bad", `${options.key} 当前不是合法 JSON 数组，请先修复`);
+      }
+      renderRules();
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  }
+
+  async function saveRules(nextRules, okText) {
+    try {
+      await api.putSettings({ [options.key]: JSON.stringify(nextRules) });
+      rules = nextRules;
+      renderRules();
+      showNotice(notice, "ok", okText);
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  }
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const id = idInput.value.trim();
+    const kind = kindSelect.value;
+    const pattern = patternInput.value.trim();
+    const reason = reasonInput.value.trim();
+    if (!id) {
+      showNotice(notice, "bad", "请填规则 id");
+      return;
+    }
+    if (rules.some((entry) => entry.id === id)) {
+      showNotice(notice, "bad", `规则 id 已存在：${id}`);
+      return;
+    }
+    if (!pattern) {
+      showNotice(notice, "bad", "请填匹配内容");
+      return;
+    }
+    let rule;
+    if (kind === "argv_prefix") {
+      const argv = pattern.split(/\s+/).filter(Boolean);
+      if (argv.length === 0) {
+        showNotice(notice, "bad", "argv_prefix 至少要有一个词");
+        return;
+      }
+      rule = { kind: "argv_prefix", argv };
+    } else {
+      rule = { kind, pattern };
+    }
+    const entry = { id, rule };
+    if (reason) {
+      entry.reason = reason;
+    }
+    await saveRules([...rules, entry], `已添加规则 ${id}`);
+    if (!notice.textContent.includes("失败")) {
+      idInput.value = "";
+      patternInput.value = "";
+      reasonInput.value = "";
+    }
+  });
+
+  loadRules();
+}
+
+function mountApprovalHistoryCard(container) {
+  const card = el("section", "card");
+  card.append(el("h3", null, "最近审批决定（decided_by）"));
+  card.append(
+    el(
+      "p",
+      "hint",
+      "记录每次审批由谁决定：human（人工）/ turbo（Turbo 自动放行）/ rule（硬拒规则）/ system / timeout。",
+    ),
+  );
+  const actions = el("div", "form-actions");
+  const refreshBtn = el("button", null, "刷新");
+  refreshBtn.type = "button";
+  actions.append(refreshBtn);
+  const notice = el("div");
+  const list = el("div", "rule-list");
+  card.append(actions, notice, list);
+
+  async function load() {
+    try {
+      const payload = await api.approvalHistory({ limit: 30 });
+      list.textContent = "";
+      const rows = payload.decisions ?? [];
+      if (rows.length === 0) {
+        list.append(el("div", "hint", "还没有审批决定记录"));
+        return;
+      }
+      for (const item of rows) {
+        const row = el("div", "rule-row");
+        row.append(
+          el("span", "badge", item.decided_by),
+          el("span", "tag", item.decision),
+          el(
+            "div",
+            "rule-detail",
+            `${item.tool_name} · ${item.decided_by}${item.rule_hit ? ` · ${item.rule_hit}` : ""}${item.reason ? ` · ${item.reason}` : ""}`,
+          ),
+          el("span", "time", String(item.created_at ?? "").replace("T", " ").slice(0, 19)),
+        );
+        list.append(row);
+      }
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  }
+
+  refreshBtn.addEventListener("click", load);
+  load();
+  container.append(card);
+}
+
+function mountTrustCard(container) {
+  const card = el("section", "card");
+  card.append(el("h3", null, "工作空间（项目目录）信任"));
+  card.append(
+    el(
+      "p",
+      "hint",
+      "工作空间目录（即项目目录）下的 .wind-chalk 配置（mcp.json / cli-tools.json / custom-tools.json / scripts / skills / prompt-templates）只有已信任才加载；信任键 = 目录 + 配置内容摘要，任一文件内容改动后旧信任自动失效。",
+    ),
+  );
+  const list = el("div");
+  const form = el("form", "form-grid");
+  const field = el("label", "field");
+  const caption = el("span", null, "工作空间目录（绝对路径）");
+  const pickRow = el("div", "composer-actions");
+  const input = document.createElement("input");
+  input.type = "text";
+  input.placeholder = "点击「选择目录…」用系统对话框选择工作空间目录";
+  const pickButton = el("button", null, "选择目录…");
+  pickButton.type = "button";
+  pickRow.append(input, pickButton);
+  field.append(caption, pickRow);
+  const actions = el("div", "form-actions");
+  const add = el("button", "primary", "信任此工作空间");
+  add.type = "submit";
+  actions.append(add);
+  const notice = el("div");
+  form.append(field, actions);
+  card.append(list, form, notice);
+  container.append(card);
+
+  pickButton.addEventListener("click", async () => {
+    const picked = await pickServerPath({
+      kind: "dir",
+      title: "选择要信任的工作空间（项目）目录",
+    });
+    if (picked) {
+      input.value = picked;
+    }
+  });
+
+  function renderTrust(records) {
+    list.textContent = "";
+    if (!records || records.length === 0) {
+      list.append(el("div", "hint", "还没有信任任何工作空间目录"));
+      return;
+    }
+    for (const record of records) {
+      const row = el("div", "profile-row");
+      const dir = el("strong", "name", record.dir);
+      const digest = el("span", "tag", String(record.sha256 ?? "").slice(0, 12));
+      digest.title = "工作空间配置内容摘要（配置改动后需重新信任）";
+      const revoke = el("button", "danger", "撤销");
+      revoke.addEventListener("click", async () => {
+        try {
+          const payload = await api.putTrust(record.dir, false);
+          renderTrust(payload.trusted ?? []);
+          showNotice(notice, "ok", `已撤销信任：${record.dir}`);
+        } catch (error) {
+          showNotice(notice, "bad", describeError(error));
+        }
+      });
+      row.append(dir, digest, revoke);
+      list.append(row);
+    }
+  }
+
+  async function load() {
+    try {
+      const payload = await api.trust();
+      renderTrust(payload.trusted ?? []);
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  }
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const dir = input.value.trim();
+    if (!dir) {
+      showNotice(notice, "bad", "请先选择工作空间目录");
+      return;
+    }
+    try {
+      const payload = await api.putTrust(dir, true);
+      input.value = "";
+      renderTrust(payload.trusted ?? []);
+      showNotice(notice, "ok", `已信任工作空间：${dir}`);
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  });
+
+  load();
+}

@@ -1,0 +1,26 @@
+[package]
+name = "wc-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SQLite schema/迁移/仓储、主目录与密钥、单实例锁、ChannelStore 的 SQLite 实现"
+
+[dependencies]
+aes-gcm.workspace = true
+async-trait.workspace = true
+
+getrandom.workspace = true
+hex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+wc-channel = { path = "../wc-channel" }
+wc-core = { path = "../wc-core" }
+
+[dev-dependencies]
+tempfile.workspace = true

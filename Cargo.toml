@@ -1,0 +1,94 @@
+[workspace]
+members = [
+    "crates/wc-core",
+    "crates/wc-channel",
+    "crates/wc-store",
+    "crates/wc-llm",
+    "crates/wc-tools",
+    "crates/wc-agent",
+    "crates/wc-server",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+
+[workspace.dependencies]
+# 版本精确锁定（与 wind-pi 同风格），便于离线/可复现构建。
+argon2 = "=0.6.0"
+anyhow = "=1.0.105"
+aes-gcm = "=0.10.3"
+async-trait = "=0.1.92"
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "original-uri"] }
+futures-util = "=0.3.34"
+getrandom = "=0.2.17"
+hex = "=0.4.3"
+mime_guess = "=2.0.5"
+rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
+rust-embed = "=8.14.0"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+tempfile = "=3.27.0"
+thiserror = "=2.0.21"
+time = { version = "=0.3.55", features = ["formatting", "parsing", "macros", "local-offset"] }
+tokio = { version = "=1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util", "fs"] }
+tokio-stream = "=0.1.19"
+tokio-util = "=0.7.20"
+tracing = "=0.1.45"
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter", "fmt"] }
+
+[package]
+name = "wind-chalk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Local web multi-model task agent (Rust single binary + zero-build ES modules UI + SQLite)"
+default-run = "wind-chalk"
+
+[lib]
+name = "wind_chalk"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wind-chalk"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wc-core = { path = "crates/wc-core" }
+wc-agent = { path = "crates/wc-agent" }
+wc-channel = { path = "crates/wc-channel" }
+wc-store = { path = "crates/wc-store" }
+wc-server = { path = "crates/wc-server" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# `libsqlite3-sys` 编译 SQLite C 源码。本机 MSVC 工具链无法为该 C 目标生成调试信息
+# （`cl -Z7` 找不到 c1.dll），因此只把它的 debug 关掉；其余 crate 不受影响。
+# 与 wind-pi 的 Cargo.toml 注释同源。
+[profile.dev.package.libsqlite3-sys]
+debug = false
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = 0
+incremental = false

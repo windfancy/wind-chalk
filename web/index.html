@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>wind-chalk</title>
+    <link rel="stylesheet" href="/css/app.css" />
+    <script type="module" src="/js/main.js"></script>
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="nav-side">
+        <a class="nav-brand" href="#/">
+          <span class="brand-dot"></span>
+          <span class="brand-name">wind-chalk</span>
+          <span class="tag" id="version">…</span>
+        </a>
+        <nav class="nav-groups" id="nav-groups">
+          <div class="nav-group">
+            <div class="nav-group-title">工作</div>
+            <a href="#/" id="nav-chat">工作台</a>
+            <a href="#/tasks" id="nav-board">任务白板</a>
+          </div>
+          <div class="nav-group">
+            <div class="nav-group-title">运行</div>
+            <a href="#/usage" id="nav-usage">用量</a>
+            <a href="#/llm-records" id="nav-llm-records">模型记录</a>
+            <a href="#/memory" id="nav-memory">记忆</a>
+            <a href="#/diagnostics" id="nav-diagnostics">诊断</a>
+          </div>
+          <div class="nav-group">
+            <div class="nav-group-title">系统</div>
+            <a href="#/models" id="nav-models">模型</a>
+            <a href="#/roles" id="nav-roles">角色编排</a>
+            <a href="#/tools" id="nav-tools">工具</a>
+            <a href="#/notify" id="nav-notify">通知</a>
+            <a href="#/security" id="nav-security">审批与安全</a>
+            <a href="#/resources" id="nav-resources">提示资源</a>
+            <a href="#/managers" id="nav-managers">管理器与预算</a>
+            <a href="#/appearance" id="nav-appearance">外观</a>
+            <a href="#/settings" id="nav-settings">通用设置</a>
+          </div>
+        </nav>
+        <div class="nav-foot">
+          <span class="status" id="conn">连接中…</span>
+        </div>
+      </aside>
+      <main id="app" class="app"></main>
+    </div>
+  </body>
+</html>

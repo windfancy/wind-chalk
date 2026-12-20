@@ -1,0 +1,37 @@
+[package]
+name = "wc-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Axum 路由、SSE、来源守卫、静态托管、AppState 装配"
+
+[dependencies]
+argon2.workspace = true
+async-trait.workspace = true
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls"] }
+axum.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+mime_guess.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+wc-agent = { path = "../wc-agent" }
+wc-channel = { path = "../wc-channel" }
+wc-core = { path = "../wc-core" }
+wc-llm = { path = "../wc-llm" }
+wc-store = { path = "../wc-store" }
+wc-tools = { path = "../wc-tools" }
+zip = { version = "=2.6.1", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+http-body-util = "=0.1.5"
+tempfile.workspace = true
+tower = { version = "=0.5.3", features = ["util"] }
