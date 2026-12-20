@@ -421,7 +421,7 @@ mod tests {
     fn wrapper_acceptance_command_is_normalized() {
         assert_eq!(
             normalize_acceptance_command(
-                r#"powershell -NoProfile -Command "$p='E:/x/PROGRESS.md'; if (Test-Path $p) { exit 0 } else { exit 1 }"#
+                "powershell -NoProfile -Command \"$p='E:/x/PROGRESS.md'; if (Test-Path $p) { exit 0 } else { exit 1 }\""
             ),
             "$p='E:/x/PROGRESS.md'; if (Test-Path $p) { exit 0 } else { exit 1 }"
         );

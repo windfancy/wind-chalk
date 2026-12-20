@@ -3378,7 +3378,7 @@ async fn execute_plan(
         } else {
             let next_attempt = attempts_now + 1;
             state.attempts.insert(node.node_key.clone(), next_attempt);
-            if next_attempt < MAX_NODE_ATTEMPTS && node.kind != NodeKind::Check {
+            if next_attempt < MAX_NODE_ATTEMPTS {
                 publish(
                     &spec,
                     Channel::Eval,

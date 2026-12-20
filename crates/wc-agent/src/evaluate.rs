@@ -554,19 +554,19 @@ mod tests {
         let (_dir, tool_ctx) = temp_ctx();
         let ctx = EvalContext::new("C1", tools(RiskLevel::Medium), tool_ctx);
         let command = if cfg!(windows) {
-            r#"powershell -NoProfile -Command "Write-Output 'wrapped-ok'"#
+            "powershell -NoProfile -Command \"Write-Output 'wrapped-ok'\"".to_string()
         } else {
-            "bash -c 'echo wrapped-ok'"
+            "bash -c 'echo wrapped-ok'".to_string()
         };
         let acceptance = Acceptance::Command {
-            command: command.into(),
+            command: command.clone(),
             expect_exit: 0,
             stdout_contains: Some("wrapped-ok".into()),
         };
         let outcome = evaluate_acceptance(&acceptance, &ctx).await;
         assert!(outcome.verdict.passed, "{}", outcome.verdict.reason);
         let evidence = outcome.evidence.expect("应产出证据");
-        assert_eq!(evidence.meta["original_command"], command);
+        assert_eq!(evidence.meta["original_command"], command.as_str());
     }
 
     #[tokio::test]
