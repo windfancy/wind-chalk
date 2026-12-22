@@ -8,12 +8,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, SqliteStore};
 
-/// finding 验证状态（与前端/API 共用）。
-pub const FINDING_VERIFICATION_STATUSES: [&str; 4] =
-    ["unverified", "needs_retest", "verified", "false_positive"];
-/// POE（Proof of Exploit / 证据强度）档位。
-pub const FINDING_POE_LEVELS: [&str; 3] = ["poc", "exploit", "confirmed"];
-
 /// 任务白板上的一条任务。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoardTask {
@@ -65,7 +59,7 @@ pub struct BoardTaskPatch {
     pub position: Option<i64>,
 }
 
-/// 一条关键情报。
+/// 一条关键情报（0.1.1：审核字段已拆到 `finding_reviews`）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BoardFinding {
     pub id: String,
@@ -76,77 +70,6 @@ pub struct BoardFinding {
     pub content: String,
     pub source: Option<String>,
     pub created_at: String,
-    #[serde(default = "finding_default_status")]
-    pub verification_status: String,
-    #[serde(default = "finding_default_poe")]
-    pub poe_level: String,
-    #[serde(default)]
-    pub verification_note: Option<String>,
-    #[serde(default)]
-    pub evidence_ids: Vec<String>,
-    #[serde(default)]
-    pub verified_by: Option<String>,
-    #[serde(default)]
-    pub verified_at: Option<String>,
-    #[serde(default)]
-    pub retest_count: i64,
-    #[serde(default)]
-    pub retest_task_id: Option<String>,
-    #[serde(default)]
-    pub last_retested_at: Option<String>,
-}
-
-fn finding_default_status() -> String {
-    "unverified".to_string()
-}
-
-fn finding_default_poe() -> String {
-    "poc".to_string()
-}
-
-/// 一次 finding 验证/重测历史。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FindingVerificationRow {
-    pub id: String,
-    pub finding_id: String,
-    /// `verify` / `false_positive` / `needs_retest` / `reopen` / `retest_requested`
-    pub action: String,
-    pub from_status: Option<String>,
-    pub to_status: String,
-    pub poe_level: Option<String>,
-    pub note: Option<String>,
-    pub evidence_ids: Vec<String>,
-    pub actor: Option<String>,
-    pub task_id: Option<String>,
-    pub created_at: String,
-}
-
-/// 新建一条验证历史。
-#[derive(Debug, Clone)]
-pub struct NewFindingVerification {
-    pub finding_id: String,
-    pub action: String,
-    pub from_status: Option<String>,
-    pub to_status: String,
-    pub poe_level: Option<String>,
-    pub note: Option<String>,
-    pub evidence_ids: Vec<String>,
-    pub actor: Option<String>,
-    pub task_id: Option<String>,
-}
-
-/// 更新 finding 的验证/POE/重测字段（`None` = 不改）。
-#[derive(Debug, Clone, Default)]
-pub struct FindingVerificationPatch {
-    pub verification_status: Option<String>,
-    pub poe_level: Option<String>,
-    pub verification_note: Option<String>,
-    pub evidence_ids: Option<Vec<String>>,
-    pub verified_by: Option<String>,
-    pub verified_at: Option<String>,
-    pub retest_count: Option<i64>,
-    pub retest_task_id: Option<String>,
-    pub last_retested_at: Option<String>,
 }
 
 /// 新建情报输入。
@@ -182,16 +105,7 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<BoardTask> {
     })
 }
 
-fn parse_evidence_ids(text: &str) -> Vec<String> {
-    serde_json::from_str::<Vec<String>>(text).unwrap_or_default()
-}
-
-fn serialize_evidence_ids(ids: &[String]) -> String {
-    serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string())
-}
-
 fn finding_from_row(row: &Row<'_>) -> rusqlite::Result<BoardFinding> {
-    let evidence: String = row.get(12)?;
     Ok(BoardFinding {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -201,37 +115,11 @@ fn finding_from_row(row: &Row<'_>) -> rusqlite::Result<BoardFinding> {
         content: row.get(5)?,
         source: row.get(6)?,
         created_at: row.get(7)?,
-        verification_status: row.get(8)?,
-        poe_level: row.get(9)?,
-        verification_note: row.get(10)?,
-        evidence_ids: parse_evidence_ids(&evidence),
-        verified_by: row.get(11)?,
-        verified_at: row.get(13)?,
-        retest_count: row.get(14)?,
-        retest_task_id: row.get(15)?,
-        last_retested_at: row.get(16)?,
-    })
-}
-
-fn verification_from_row(row: &Row<'_>) -> rusqlite::Result<FindingVerificationRow> {
-    let evidence: String = row.get(7)?;
-    Ok(FindingVerificationRow {
-        id: row.get(0)?,
-        finding_id: row.get(1)?,
-        action: row.get(2)?,
-        from_status: row.get(3)?,
-        to_status: row.get(4)?,
-        poe_level: row.get(5)?,
-        note: row.get(6)?,
-        evidence_ids: parse_evidence_ids(&evidence),
-        actor: row.get(8)?,
-        task_id: row.get(9)?,
-        created_at: row.get(10)?,
     })
 }
 
 const TASK_COLUMNS: &str = "id, session_id, run_id, plan_node_key, title, description, acceptance, status, owner, priority, result_summary, review_note, created_by, created_at, updated_at, position";
-const FINDING_COLUMNS: &str = "id, session_id, run_id, task_id, kind, content, source, created_at, verification_status, poe_level, verification_note, verified_by, evidence_ids, verified_at, retest_count, retest_task_id, last_retested_at";
+const FINDING_COLUMNS: &str = "id, session_id, run_id, task_id, kind, content, source, created_at";
 
 impl SqliteStore {
     /// 列出会话的任务白板（按 position, 创建时间）。
@@ -554,150 +442,14 @@ impl SqliteStore {
                         now,
                     ],
                 )?;
+                // 0.1.1：每条 finding 同步建一条默认审核状态（见 `review.rs`）。
+                crate::review::ensure_default_review(conn, &id, &now)?;
                 let finding = conn.query_row(
                     &format!("SELECT {FINDING_COLUMNS} FROM board_findings WHERE id = ?1"),
                     params![id],
                     finding_from_row,
                 )?;
                 Ok(finding)
-            })
-            .await
-    }
-
-    /// 更新 finding 的验证/POE/重测字段（`None` 不改）。
-    pub async fn update_finding_verification(
-        &self,
-        id: &str,
-        patch: FindingVerificationPatch,
-    ) -> Result<Option<BoardFinding>> {
-        let id = id.to_string();
-        self.db()
-            .run(move |conn| {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT {FINDING_COLUMNS} FROM board_findings WHERE id = ?1"
-                ))?;
-                let mut rows = stmt.query_map(params![id], finding_from_row)?;
-                let Some(mut finding) = rows.next().transpose()? else {
-                    return Ok(None);
-                };
-                if let Some(status) = patch.verification_status {
-                    finding.verification_status = status;
-                }
-                if let Some(poe) = patch.poe_level {
-                    finding.poe_level = poe;
-                }
-                if let Some(note) = patch.verification_note {
-                    finding.verification_note = if note.trim().is_empty() {
-                        None
-                    } else {
-                        Some(note.trim().to_string())
-                    };
-                }
-                if let Some(evidence) = patch.evidence_ids {
-                    finding.evidence_ids = evidence;
-                }
-                if let Some(by) = patch.verified_by {
-                    finding.verified_by = if by.trim().is_empty() {
-                        None
-                    } else {
-                        Some(by.trim().to_string())
-                    };
-                }
-                if let Some(at) = patch.verified_at {
-                    finding.verified_at = if at.trim().is_empty() {
-                        None
-                    } else {
-                        Some(at.trim().to_string())
-                    };
-                }
-                if let Some(count) = patch.retest_count {
-                    finding.retest_count = count;
-                }
-                if let Some(task_id) = patch.retest_task_id {
-                    finding.retest_task_id = if task_id.trim().is_empty() {
-                        None
-                    } else {
-                        Some(task_id.trim().to_string())
-                    };
-                }
-                if let Some(at) = patch.last_retested_at {
-                    finding.last_retested_at = if at.trim().is_empty() {
-                        None
-                    } else {
-                        Some(at.trim().to_string())
-                    };
-                }
-                conn.execute(
-                    "UPDATE board_findings SET verification_status = ?2, poe_level = ?3, verification_note = ?4, evidence_ids = ?5, verified_by = ?6, verified_at = ?7, retest_count = ?8, retest_task_id = ?9, last_retested_at = ?10 WHERE id = ?1",
-                    params![
-                        finding.id,
-                        finding.verification_status,
-                        finding.poe_level,
-                        finding.verification_note,
-                        serialize_evidence_ids(&finding.evidence_ids),
-                        finding.verified_by,
-                        finding.verified_at,
-                        finding.retest_count,
-                        finding.retest_task_id,
-                        finding.last_retested_at,
-                    ],
-                )?;
-                Ok(Some(finding))
-            })
-            .await
-    }
-
-    /// 追加一条 finding 验证/重测历史。
-    pub async fn add_finding_verification(
-        &self,
-        input: NewFindingVerification,
-    ) -> Result<FindingVerificationRow> {
-        let id = wc_core::ids::new_id("fv");
-        let now = wc_core::clock::now_rfc3339();
-        self.db()
-            .run(move |conn| {
-                conn.execute(
-                    "INSERT INTO finding_verifications (id, finding_id, action, from_status, to_status, poe_level, note, evidence_ids, actor, task_id, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    params![
-                        id,
-                        input.finding_id,
-                        input.action,
-                        input.from_status,
-                        input.to_status,
-                        input.poe_level,
-                        input.note,
-                        serialize_evidence_ids(&input.evidence_ids),
-                        input.actor,
-                        input.task_id,
-                        now,
-                    ],
-                )?;
-                let row = conn.query_row(
-                    "SELECT id, finding_id, action, from_status, to_status, poe_level, note, evidence_ids, actor, task_id, created_at FROM finding_verifications WHERE id = ?1",
-                    params![id],
-                    verification_from_row,
-                )?;
-                Ok(row)
-            })
-            .await
-    }
-
-    /// 列出某条 finding 的验证/重测历史（时间倒序）。
-    pub async fn list_finding_verifications(
-        &self,
-        finding_id: &str,
-    ) -> Result<Vec<FindingVerificationRow>> {
-        let finding_id = finding_id.to_string();
-        self.db()
-            .run(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT id, finding_id, action, from_status, to_status, poe_level, note, evidence_ids, actor, task_id, created_at FROM finding_verifications WHERE finding_id = ?1 ORDER BY created_at DESC, rowid DESC",
-                )?;
-                let rows = stmt
-                    .query_map(params![finding_id], verification_from_row)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
             })
             .await
     }

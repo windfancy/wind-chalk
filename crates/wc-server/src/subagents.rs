@@ -23,9 +23,7 @@ use wc_agent::subagents::{
     SubagentSpawnRequest,
 };
 use wc_core::{Channel, NewChannelMessage};
-use wc_store::{
-    BoardTaskPatch, NewBoardFinding, NewBoardTask, NewSubagent, SubagentPatch, SubagentRow,
-};
+use wc_store::{BoardTaskPatch, NewBoardTask, NewSubagent, SubagentPatch, SubagentRow};
 
 use crate::error::HttpError;
 use crate::state::AppState;
@@ -552,45 +550,8 @@ pub(crate) async fn spawn_subagent(
                 },
             )
             .await;
-        let finding_content = if summary.is_empty() {
-            format!(
-                "子代理「{}」{}：{}",
-                row_name,
-                final_status,
-                error_text.clone().unwrap_or_default()
-            )
-        } else {
-            format!("子代理「{}」结果概要：{}", row_name, summary)
-        };
-        let _ = state_clone
-            .store
-            .add_board_finding(NewBoardFinding {
-                session_id: root_session_id.clone(),
-                run_id: parent_run_id.clone(),
-                task_id: Some(task_id.clone()),
-                kind: Some("result_summary".to_string()),
-                content: summarize_text(&finding_content, 1200),
-                source: Some(format!("subagent:{subagent_id}")),
-            })
-            .await;
-        if final_status != "done" {
-            let _ = state_clone
-                .store
-                .add_board_finding(NewBoardFinding {
-                    session_id: root_session_id.clone(),
-                    run_id: parent_run_id.clone(),
-                    task_id: Some(task_id.clone()),
-                    kind: Some("execution_error".to_string()),
-                    content: format!(
-                        "子代理「{}」执行失败（{}）：{}",
-                        row_name,
-                        final_status,
-                        error_text.clone().unwrap_or_default()
-                    ),
-                    source: Some(format!("subagent:{subagent_id}")),
-                })
-                .await;
-        }
+        // 0.1.1 A6：子代理结果概要/失败属过程流水，只走 subagent.finished 通道事件，
+        // 不再写关键情报共享（情报共享只留用户/模型主动标注的 fact/risk/insight/decision）。
         publish_event(
             &state_clone,
             &root_session_id,

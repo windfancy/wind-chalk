@@ -32,7 +32,10 @@ pub use context::{
 };
 pub use delta::{DEFAULT_DELTA_CAPACITY, DeltaBus, DeltaEvent, DeltaKind};
 pub use digest::{DigestConfig, DigestOutcome};
-pub use evaluate::{EvalContext, EvaluationOutcome, EvidenceDraft, Verdict, VerdictSource};
+pub use evaluate::{
+    EvalContext, EvaluationOutcome, EvidenceDraft, GoalVerdict, Verdict, VerdictSource,
+    evaluate_goal,
+};
 pub use guard::{
     Budget, EscalationConfig, EscalationTarget, LoopAction, LoopDetector, LoopVerdict,
 };
@@ -41,14 +44,17 @@ pub use memory::{
     MemoryStore, MemoryWrite, NoMemory, Relation, SourceRef,
 };
 pub use messages::MessageContent;
-pub use plan::{Acceptance, NodeKind, NodeStatus, Plan, PlanNode};
+pub use plan::{
+    Acceptance, AppliedRevision, AttackIntent, NodeKind, NodeStatus, Plan, PlanAsset, PlanNode,
+    PlanRevision, apply_revision, goal_criteria,
+};
 pub use prompt::PromptResource;
 pub use question::{NoQuestions, QuestionHandler, QuestionRequest};
 pub use runner::{RunManager, RunOutcome, RunSpec, execute};
 pub use store::{
     AgentError, AgentStore, ApprovalDecisionRecord, EvidenceRef, MessageRecord, QueuedInputRecord,
-    SaveCompaction, SaveEvaluation, SaveEvidence, SavePlan, SavePlanNode, SavedPlan, SavedPlanNode,
-    ToolCallRecord, UsageEntry,
+    SaveCompaction, SaveEvaluation, SaveEvidence, SavePlan, SavePlanNode, SavePlanRevision,
+    SavedPlan, SavedPlanNode, ToolCallRecord, UsageEntry,
 };
 pub use subagents::{
     CANCEL_SUBAGENT_TOOL, GET_SUBAGENT_RESULT_TOOL, GET_SUBAGENT_TRACE_TOOL, LIST_SUBAGENTS_TOOL,

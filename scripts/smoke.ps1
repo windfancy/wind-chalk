@@ -13,6 +13,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# 真实二进制的 CLI 输出含中文；Windows PowerShell 5.1 默认按 ANSI 解码会乱码。
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $exe = Join-Path $root "target\release\wind-chalk.exe"
 if (-not (Test-Path $exe)) {
@@ -256,7 +258,7 @@ try {
     Check "cli import restores session into another home" $importOk ("exit=" + $LASTEXITCODE + " out=" + $importOut.Trim())
 
     $gcOut = & $exe gc --home $cliHome 2>&1 | Out-String
-    $gcOk = ($LASTEXITCODE -eq 0) -and ($gcOut -match "gc evidence_rows=")
+    $gcOk = ($LASTEXITCODE -eq 0) -and ($gcOut -match "evidence_rows=\d+")
     Check "cli gc runs" $gcOk ("exit=" + $LASTEXITCODE + " out=" + $gcOut.Trim())
 
     $deleted = Invoke-Api -Method DELETE -Path "/api/sessions/$sessionId" -Headers $csrfHeaders

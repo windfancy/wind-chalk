@@ -41,6 +41,13 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Result<Json<Value>, H
     let schema_version = state.schema_version().await;
     let key_present = state.paths.secret_key.exists();
     let home_writable = state.paths.home_writable();
+    // 0.2.0：配置体检（坏规则/非法范围/悬空绑定/关键角色缺失）
+    let settings = crate::api::settings_map(&state).await.unwrap_or_default();
+    let profiles = state.store.list_profiles().await.unwrap_or_default();
+    let bindings = state.store.list_role_bindings().await.unwrap_or_default();
+    let active = state.store.active_profile_name().await.ok().flatten();
+    let config_issues =
+        crate::config_check::config_issues(&settings, &profiles, &bindings, active.as_deref());
     Ok(Json(json!({
         "status": "ok",
         "version": state.version,
@@ -73,6 +80,7 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Result<Json<Value>, H
         "home": { "path": state.paths.home.display().to_string(), "writable": home_writable },
         "channel": { "subscribers": state.bus.subscriber_count(), "delta_subscribers": state.deltas.subscriber_count() },
         "runs": { "active": state.runs.active_count() },
+        "config_issues": config_issues,
     })))
 }
 

@@ -26,7 +26,7 @@
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /api/health` | 健康状态：DB/密钥/主目录/服务信息 + `paths`（home / db_file / web_dir / evidence_dir / files_dir / exports_dir / logs_dir） |
+| `GET /api/health` | 健康状态：DB/密钥/主目录/服务信息 + `paths`（home / db_file / web_dir / evidence_dir / files_dir / exports_dir / logs_dir）+ `config_issues`（配置体检问题 `[{level, key, message}]`，空 = 健康） |
 | `GET /api/version` | 名称、版本、schema 版本 |
 | `GET /api/logs?tail=200` | 日志尾部（已脱敏） |
 
@@ -63,7 +63,12 @@
 | `POST /api/model-profiles/{id}/test` | 连通性测试 |
 | `POST /api/model-profiles/{id}/activate` | 激活为默认 executor profile |
 | `GET/PUT /api/roles` | 角色绑定与降级链 |
-| `GET/PUT /api/settings` | 设置注册表列表 / 批量写入：`{patch: {key: value}}`；`tools.approval_rules` / `tools.deny_rules` / `tools.disabled` 写入前严格校验（坏 JSON/正则/argv → 400） |
+| `GET/PUT /api/settings` | 设置注册表列表 / 批量写入：`{patch: {key: value}}`；`tools.approval_rules` / `tools.deny_rules` / `tools.disabled` / `tools.target_scope` 写入前严格校验（坏 JSON/正则/argv/CIDR → 400） |
+| `GET /api/settings/export` | 导出已修改的设置覆盖项：`{version, exported_at, settings}`（不含 profile / 密钥 / 角色绑定） |
+| `POST /api/settings/import` | `{settings, mode: "merge"|"replace"}`：全量校验通过才写入，任一键非法 → 400 且零改动；`replace` 先清空全部覆盖 |
+| `POST /api/settings/reset` | `{keys?: [..]}`：恢复指定键为默认（不传/空数组 = 全部覆盖项删除）；未知键 → 400 |
+| `GET /api/settings/presets` | 内置预设列表 `{presets: [{id, name, description, settings}], keys}`（`default` / `strict_security`，只含白名单键） |
+| `POST /api/settings/presets/{id}/apply` | `{dry_run?}`：应用预设，返回 `{preset, dry_run, changes: [{key, from, to}], applied}`；`dry_run=true` 只预览不写入；未知预设 → 404 |
 | `GET /api/usage?session_id=&run_id=` | 用量台账汇总 |
 | `GET /api/catalog/models` | 内置模型目录（窗口/能力/价格，`catalog_version`、`default_context_window`） |
 
@@ -83,6 +88,9 @@
 | `POST /api/memory/{id}/move` | 换库：`{scope, session_id?, day?}`；撞上目标库同一条 409 |
 | `POST /api/memory/relate` | 写关系：`{subject, predicate, object, text?, aliases?}` |
 | `GET /api/memory/graph` | 实体关系图：`{nodes, edges}` |
+| `POST /api/memory/bulk` | `{ids: [..], action: "accept"|"reject"|"delete"}`：批量审阅 / 删除（≤200 条），逐条结果 `{action, applied, failed, results: [{id, ok, error?}]}`，不整体失败 |
+| `GET /api/memory/recalls?session_id=&limit=` | 最近记忆召回记录（新的在前）：`{recalls: [{id, session_id, run_id, query, injected_ids, candidates_count, injected_count, block_tokens, created_at}]}` |
+| — | `GET /api/memory` 读取前会按 `memory.candidate_ttl_days` 把过期候选归档为 `rejected`（标 `expired_reason=candidate_ttl`） |
 
 ## 信任 / 工具 / 提示资源
 
@@ -125,7 +133,7 @@
 | `POST /api/findings/{id}/retest` | `{instruction?}`：创建一条 `待验收` 任务并把 finding 置为 `needs_retest`（`retest_count+1`、记录 `retest_task_id`），写验证历史 |
 | `GET /api/findings/{id}/verifications` | finding 的验证/重测历史（action / from→to / poe_level / note / evidence_ids / actor / task_id） |
 | `GET /api/approvals/history?session_id=&limit=` | 审批决定审计（decision / decided_by: human·turbo·rule·system·timeout / rule_hit / reason） |
-| `GET/PUT/DELETE /api/sessions/{id}/scope` | 会话级目标范围覆盖（`{targets?: [host|*.domain|IPv4 CIDR]}`；GET 返回 `targets/inherited/global_targets/effective_targets/mode`；DELETE 恢复继承全局 `tools.target_scope`） |
+| `GET/PUT/DELETE /api/sessions/{id}/scope` | 会话级目标范围覆盖（`{targets?: [host|*.domain|IPv4 CIDR|URL|host:port|host/path|METHODS:...]}`；GET 返回 `targets/inherited/global_targets/effective_targets/mode`；DELETE 恢复继承全局 `tools.target_scope`） |
 | `GET/POST /api/skills`、`GET/POST /api/prompt-templates` | 提示资源列表 / 写入：`{name, content, scope?, cwd?}` |
 | `DELETE /api/skills/{name}?scope=&cwd=`、`DELETE /api/prompt-templates/{name}?scope=&cwd=` | 删除 |
 | `GET /api/sessions/{id}/attachments` | 附件列表 |
@@ -136,11 +144,11 @@
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /api/sessions/{id}/plan` | 最新计划 + 节点 + 验收/压缩历史 |
+| `GET /api/sessions/{id}/plan` | 最新计划 + 节点 + 验收/压缩历史 + 重规划记录 `revisions`（0.3.1 起计划带 `scope_snapshot_json`，节点带 `intent_json`/`asset_ids`；0.3.2 起计划带 `goal_status`/`loop_count`/`goal_criteria_json`） |
 | `GET /api/sessions/{id}/evidence` | 证据列表 |
 | `GET /api/evidence/{id}/raw` | 证据原始内容 |
 | `GET /api/sessions/{id}/compactions` | 压缩记录 |
-| `POST /api/sessions/{id}/export` | 导出 zip（manifest / transcript.md / messages.json / plan.json / channel.jsonl / evaluations.json / attachments.json + 小体积附件） |
+| `POST /api/sessions/{id}/export` | 导出 zip（manifest / transcript.md / messages.json / plan.json / channel.jsonl / evaluations.json / attachments.json / reviews.json（finding 审核状态与验证记录）+ 小体积附件） |
 | `GET /api/exports/{name}` | 下载 `data/exports/` 下的导出包 |
 
 ## SSE 事件

@@ -16,6 +16,14 @@ pub struct NewPlan {
     pub revision: i64,
     pub status: String,
     pub analysis: Option<String>,
+    /// 规划时冻结的授权范围快照（JSON：`{entries, mode}`）；无范围环境为 `None`。
+    pub scope_snapshot_json: Option<String>,
+    /// goal 级状态：`pending` / `met` / `unmet`。
+    pub goal_status: Option<String>,
+    /// 已执行的增量重规划轮数。
+    pub loop_count: i64,
+    /// goal 级验收判据快照（JSON 字符串数组）。
+    pub goal_criteria_json: Option<String>,
     pub nodes: Vec<NewPlanNode>,
 }
 
@@ -29,6 +37,13 @@ pub struct NewPlanNode {
     pub depends_on: Vec<String>,
     pub tool_hint: Option<String>,
     pub acceptance_json: Option<String>,
+    /// 攻击意图（JSON：`AttackIntent`）；通用工程节点为 `None`。
+    pub intent_json: Option<String>,
+    /// 锚定的资产 id 列表（规划时已校验存在且在当前授权范围内）。
+    pub asset_ids: Vec<String>,
+    /// 节点验收判定（JSON：`Verdict`）。
+    pub verdict_json: Option<String>,
+    pub attempts: i64,
     pub position: i64,
 }
 
@@ -42,6 +57,10 @@ pub struct PlanRow {
     pub revision: i64,
     pub status: String,
     pub analysis: Option<String>,
+    pub scope_snapshot_json: Option<String>,
+    pub goal_status: Option<String>,
+    pub loop_count: i64,
+    pub goal_criteria_json: Option<String>,
     pub created_at: String,
     pub nodes: Vec<PlanNodeRow>,
 }
@@ -56,9 +75,35 @@ pub struct PlanNodeRow {
     pub depends_on: Vec<String>,
     pub tool_hint: Option<String>,
     pub acceptance_json: Option<String>,
+    pub intent_json: Option<String>,
+    pub asset_ids: Vec<String>,
     pub verdict_json: Option<String>,
     pub attempts: i64,
     pub position: i64,
+}
+
+/// 一条计划修订记录（写 `plan_revisions`）。
+#[derive(Debug, Clone)]
+pub struct NewPlanRevision {
+    pub plan_id: String,
+    pub revision: i64,
+    pub loop_count: i64,
+    pub reason: String,
+    pub gaps: Vec<String>,
+    pub changes_json: Option<String>,
+}
+
+/// 计划修订行。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanRevisionRow {
+    pub id: i64,
+    pub plan_id: String,
+    pub revision: i64,
+    pub loop_count: i64,
+    pub reason: String,
+    pub gaps: Vec<String>,
+    pub changes_json: Option<String>,
+    pub created_at: String,
 }
 
 /// 评估记录（写 `evaluations`）。
@@ -99,13 +144,19 @@ impl SqliteStore {
                     rusqlite::TransactionBehavior::Immediate,
                 )?;
                 transaction.execute(
-                    "INSERT INTO plans(id, session_id, run_id, objective, revision, status, analysis_json, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    "INSERT INTO plans(id, session_id, run_id, objective, revision, status, analysis_json,
+                                        scope_snapshot_json, goal_status, loop_count, goal_criteria_json,
+                                        created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                      ON CONFLICT(id) DO UPDATE SET
                          objective = excluded.objective,
                          revision = excluded.revision,
                          status = excluded.status,
-                         analysis_json = excluded.analysis_json",
+                         analysis_json = excluded.analysis_json,
+                         scope_snapshot_json = excluded.scope_snapshot_json,
+                         goal_status = excluded.goal_status,
+                         loop_count = excluded.loop_count,
+                         goal_criteria_json = excluded.goal_criteria_json",
                     params![
                         plan.id,
                         plan.session_id,
@@ -114,6 +165,10 @@ impl SqliteStore {
                         plan.revision,
                         plan.status,
                         plan.analysis,
+                        plan.scope_snapshot_json,
+                        plan.goal_status,
+                        plan.loop_count,
+                        plan.goal_criteria_json,
                         now,
                     ],
                 )?;
@@ -124,8 +179,9 @@ impl SqliteStore {
                 for node in &plan.nodes {
                     transaction.execute(
                         "INSERT INTO plan_nodes(plan_id, node_key, title, kind, status, depends_on_json,
-                                                tool_hint, acceptance_json, verdict_json, attempts, position)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 0, ?9)",
+                                                tool_hint, acceptance_json, intent_json, asset_ids_json,
+                                                verdict_json, attempts, position)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                         params![
                             plan.id,
                             node.node_key,
@@ -135,6 +191,10 @@ impl SqliteStore {
                             serde_json::to_string(&node.depends_on).unwrap_or_else(|_| "[]".into()),
                             node.tool_hint,
                             node.acceptance_json,
+                            node.intent_json,
+                            serde_json::to_string(&node.asset_ids).unwrap_or_else(|_| "[]".into()),
+                            node.verdict_json,
+                            node.attempts,
                             node.position,
                         ],
                     )?;
@@ -160,6 +220,83 @@ impl SqliteStore {
             .await
     }
 
+    /// 更新 goal 级状态与重规划轮数。
+    pub async fn set_plan_goal(
+        &self,
+        plan_id: &str,
+        goal_status: &str,
+        loop_count: i64,
+    ) -> Result<()> {
+        let plan_id = plan_id.to_string();
+        let goal_status = goal_status.to_string();
+        self.db()
+            .run(move |conn| {
+                conn.execute(
+                    "UPDATE plans SET goal_status = ?2, loop_count = ?3 WHERE id = ?1",
+                    params![plan_id, goal_status, loop_count],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// 追加一条计划修订记录。
+    pub async fn add_plan_revision(&self, input: NewPlanRevision) -> Result<()> {
+        let now = wc_core::clock::now_rfc3339();
+        self.db()
+            .run(move |conn| {
+                conn.execute(
+                    "INSERT INTO plan_revisions(plan_id, revision, loop_count, reason, gaps_json,
+                                                changes_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        input.plan_id,
+                        input.revision,
+                        input.loop_count,
+                        input.reason,
+                        serde_json::to_string(&input.gaps).unwrap_or_else(|_| "[]".into()),
+                        input.changes_json,
+                        now,
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// 某计划的修订历史（按 revision 升序）。
+    pub async fn list_plan_revisions(&self, plan_id: &str) -> Result<Vec<PlanRevisionRow>> {
+        let plan_id = plan_id.to_string();
+        self.db()
+            .run(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT id, plan_id, revision, loop_count, reason, gaps_json, changes_json, created_at
+                     FROM plan_revisions WHERE plan_id = ?1 ORDER BY revision ASC, id ASC",
+                )?;
+                let rows = statement.query_map(params![plan_id], |row| {
+                    let gaps_text: Option<String> = row.get(5)?;
+                    Ok(PlanRevisionRow {
+                        id: row.get(0)?,
+                        plan_id: row.get(1)?,
+                        revision: row.get(2)?,
+                        loop_count: row.get(3)?,
+                        reason: row.get(4)?,
+                        gaps: gaps_text
+                            .and_then(|text| serde_json::from_str(&text).ok())
+                            .unwrap_or_default(),
+                        changes_json: row.get(6)?,
+                        created_at: row.get(7)?,
+                    })
+                })?;
+                let mut collected = Vec::new();
+                for row in rows {
+                    collected.push(row?);
+                }
+                Ok(collected)
+            })
+            .await
+    }
+
     /// 更新节点状态（可选写 verdict 与 attempts，可选写 started/finished 时间）。
     pub async fn set_node_status(
         &self,
@@ -181,7 +318,7 @@ impl SqliteStore {
                         verdict_json = COALESCE(?4, verdict_json),
                         attempts = COALESCE(?5, attempts),
                         started_at = CASE WHEN ?3 = 'running' AND started_at IS NULL THEN ?6 ELSE started_at END,
-                        finished_at = CASE WHEN ?3 IN ('done','failed','skipped') THEN ?6 ELSE finished_at END
+                        finished_at = CASE WHEN ?3 IN ('done','failed','skipped','superseded') THEN ?6 ELSE finished_at END
                      WHERE plan_id = ?1 AND node_key = ?2",
                     params![plan_id, node_key, status, verdict_json, attempts, now],
                 )?;
@@ -407,7 +544,8 @@ impl SqliteStore {
 fn load_plan_sync(conn: &rusqlite::Connection, plan_id: &str) -> Result<Option<PlanRow>> {
     let plan = conn
         .query_row(
-            "SELECT id, session_id, run_id, objective, revision, status, analysis_json, created_at
+            "SELECT id, session_id, run_id, objective, revision, status, analysis_json,
+                    scope_snapshot_json, goal_status, loop_count, goal_criteria_json, created_at
              FROM plans WHERE id = ?1",
             params![plan_id],
             |row| {
@@ -419,23 +557,41 @@ fn load_plan_sync(conn: &rusqlite::Connection, plan_id: &str) -> Result<Option<P
                     row.get::<_, i64>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<String>>(6)?,
-                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, String>(11)?,
                 ))
             },
         )
         .optional()?;
-    let Some((id, session_id, run_id, objective, revision, status, analysis, created_at)) = plan
+    let Some((
+        id,
+        session_id,
+        run_id,
+        objective,
+        revision,
+        status,
+        analysis,
+        scope_snapshot_json,
+        goal_status,
+        loop_count,
+        goal_criteria_json,
+        created_at,
+    )) = plan
     else {
         return Ok(None);
     };
 
     let mut statement = conn.prepare(
         "SELECT node_key, title, kind, status, depends_on_json, tool_hint, acceptance_json,
-                verdict_json, attempts, position
+                intent_json, asset_ids_json, verdict_json, attempts, position
          FROM plan_nodes WHERE plan_id = ?1 ORDER BY position ASC, id ASC",
     )?;
     let rows = statement.query_map(params![plan_id], |row| {
         let depends_text: Option<String> = row.get(4)?;
+        let asset_ids_text: Option<String> = row.get(8)?;
         Ok(PlanNodeRow {
             node_key: row.get(0)?,
             title: row.get(1)?,
@@ -446,9 +602,13 @@ fn load_plan_sync(conn: &rusqlite::Connection, plan_id: &str) -> Result<Option<P
                 .unwrap_or_default(),
             tool_hint: row.get(5)?,
             acceptance_json: row.get(6)?,
-            verdict_json: row.get(7)?,
-            attempts: row.get(8)?,
-            position: row.get(9)?,
+            intent_json: row.get(7)?,
+            asset_ids: asset_ids_text
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default(),
+            verdict_json: row.get(9)?,
+            attempts: row.get(10)?,
+            position: row.get(11)?,
         })
     })?;
     let mut nodes = Vec::new();
@@ -464,6 +624,10 @@ fn load_plan_sync(conn: &rusqlite::Connection, plan_id: &str) -> Result<Option<P
         revision,
         status,
         analysis,
+        scope_snapshot_json,
+        goal_status,
+        loop_count,
+        goal_criteria_json,
         created_at,
         nodes,
     }))
@@ -494,6 +658,10 @@ mod tests {
             revision: 0,
             status: "active".into(),
             analysis: Some("先看路由".into()),
+            scope_snapshot_json: None,
+            goal_status: Some("pending".into()),
+            loop_count: 0,
+            goal_criteria_json: Some(r#"["目标：加 /health"]"#.into()),
             nodes: vec![
                 NewPlanNode {
                     node_key: "T1".into(),
@@ -503,6 +671,10 @@ mod tests {
                     depends_on: vec![],
                     tool_hint: Some("read".into()),
                     acceptance_json: None,
+                    intent_json: None,
+                    asset_ids: vec![],
+                    verdict_json: None,
+                    attempts: 0,
                     position: 0,
                 },
                 NewPlanNode {
@@ -513,6 +685,10 @@ mod tests {
                     depends_on: vec!["T1".into()],
                     tool_hint: None,
                     acceptance_json: Some(r#"{"kind":"command","command":"true"}"#.into()),
+                    intent_json: None,
+                    asset_ids: vec![],
+                    verdict_json: None,
+                    attempts: 0,
                     position: 1,
                 },
             ],
@@ -604,6 +780,90 @@ mod tests {
         let found = store.plan_for_run("r_1").await.unwrap().unwrap();
         assert_eq!(found.id, "p_1");
         assert!(store.plan_for_run("r_missing").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn plan_intent_anchors_and_scope_snapshot_round_trip() {
+        let store = store();
+        let mut input = plan();
+        input.scope_snapshot_json = Some(r#"{"entries":["example.com"],"mode":"approval"}"#.into());
+        input.nodes[0].intent_json =
+            Some(r#"{"hypothesis":"存在未授权访问","vuln_class":"idor","verify_method":"对比三视角响应"}"#.into());
+        input.nodes[0].asset_ids = vec!["asset_1".into(), "asset_2".into()];
+        store.save_plan(input).await.unwrap();
+
+        let loaded = store.load_plan("p_1").await.unwrap().unwrap();
+        assert_eq!(
+            loaded.scope_snapshot_json.as_deref(),
+            Some(r#"{"entries":["example.com"],"mode":"approval"}"#)
+        );
+        assert!(
+            loaded.nodes[0]
+                .intent_json
+                .as_deref()
+                .unwrap()
+                .contains("idor")
+        );
+        assert_eq!(
+            loaded.nodes[0].asset_ids,
+            vec!["asset_1".to_string(), "asset_2".to_string()]
+        );
+        assert!(loaded.nodes[1].asset_ids.is_empty());
+        assert!(loaded.nodes[1].intent_json.is_none());
+    }
+
+    #[tokio::test]
+    async fn plan_goal_fields_and_revisions_round_trip() {
+        let store = store();
+        store.save_plan(plan()).await.unwrap();
+        store
+            .set_plan_goal("p_1", "unmet", 1)
+            .await
+            .unwrap();
+        store
+            .add_plan_revision(NewPlanRevision {
+                plan_id: "p_1".into(),
+                revision: 1,
+                loop_count: 1,
+                reason: "C1 验收命令写错".into(),
+                gaps: vec!["节点 C1 失败".into(), "未覆盖资产 asset_1".into()],
+                changes_json: Some(r#"{"added":["C2"],"dropped":["C1"],"modified":[]}"#.into()),
+            })
+            .await
+            .unwrap();
+        let loaded = store.load_plan("p_1").await.unwrap().unwrap();
+        assert_eq!(loaded.goal_status.as_deref(), Some("unmet"));
+        assert_eq!(loaded.loop_count, 1);
+        assert!(loaded.goal_criteria_json.as_deref().unwrap().contains("/health"));
+
+        let revisions = store.list_plan_revisions("p_1").await.unwrap();
+        assert_eq!(revisions.len(), 1);
+        assert_eq!(revisions[0].revision, 1);
+        assert_eq!(revisions[0].reason, "C1 验收命令写错");
+        assert_eq!(revisions[0].gaps, vec!["节点 C1 失败", "未覆盖资产 asset_1"]);
+        assert!(revisions[0].changes_json.as_deref().unwrap().contains("C2"));
+        assert!(store.list_plan_revisions("p_missing").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn save_plan_preserves_verdict_and_attempts_when_provided() {
+        let store = store();
+        let mut input = plan();
+        input.revision = 1;
+        input.loop_count = 1;
+        input.nodes[0].status = "done".into();
+        input.nodes[0].verdict_json = Some(r#"{"passed":true,"reason":"ok"}"#.into());
+        input.nodes[0].attempts = 2;
+        input.nodes[1].status = "superseded".into();
+        store.save_plan(input).await.unwrap();
+
+        let loaded = store.load_plan("p_1").await.unwrap().unwrap();
+        assert_eq!(loaded.revision, 1);
+        assert_eq!(loaded.loop_count, 1);
+        assert_eq!(loaded.nodes[0].status, "done");
+        assert_eq!(loaded.nodes[0].attempts, 2);
+        assert!(loaded.nodes[0].verdict_json.as_deref().unwrap().contains("\"passed\":true"));
+        assert_eq!(loaded.nodes[1].status, "superseded");
     }
 
     #[tokio::test]

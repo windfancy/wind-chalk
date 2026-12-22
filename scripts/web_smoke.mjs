@@ -4,6 +4,7 @@
 // 看不出来的问题（main.js 曾把 ../api.js 写成 404，导致整页按钮全空点）。
 // 用法：node scripts/web_smoke.mjs  （由 verify.ps1 调用）
 
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 
@@ -281,11 +282,12 @@ const fixtures = {
   },
   "/api/version": { name: "wind-chalk", version: "0.0.1", schema_version: 3 },
   "/api/health": {
-    status: "ok",
-    db: { ok: true, schema_version: 3 },
+    status: "degraded",
+    db: { ok: true, schema_version: 10 },
     key: { present: true },
     server: { loopback: true, auth_mode: "auto" },
     paths: { home: "/home/u/.wind-chalk", db_file: "/home/u/.wind-chalk/data/wind-chalk.db" },
+    config_issues: [{ level: "warning", key: "roles.judge", message: "未绑定 judge 角色" }],
   },
   "/api/sessions": {
     sessions: [
@@ -326,11 +328,40 @@ const fixtures = {
       { key: "tools.allow_risk", kind: "enum", value: "medium", default: "medium", values: ["low", "medium", "high"], description: "工具风险上限", source: "default" },
       { key: "tools.approval_rules", kind: "str", value: "[]", default: "[]", description: "审批规则", source: "default" },
       { key: "tools.deny_rules", kind: "str", value: "[{\"id\":\"deny-rm-root\",\"rule\":{\"kind\":\"regex\",\"pattern\":\"rm -rf /\"}}]", default: "[]", description: "硬拒规则", source: "default" },
+      { key: "tools.target_scope", kind: "str", value: "[\"example.com\"]", default: "[]", description: "目标范围限制", source: "db" },
+      { key: "tools.target_scope_mode", kind: "enum", value: "approval", default: "approval", values: ["approval", "deny"], description: "目标范围外策略", source: "default" },
       { key: "workspace.default_cwd", kind: "str", value: "", default: "", description: "默认工作空间目录", source: "default" },
+      { key: "memory.recall_half_life_days", kind: "int", value: 30, default: 30, min: 1, max: 365, description: "召回半衰期（天）", source: "default" },
       { key: "executor.local_min_context_window", kind: "int", value: 32000, default: 32000, min: 1024, max: 2000000, description: "本地最小窗口", source: "default" },
       { key: "context.compaction.percent", kind: "int", value: 80, default: 80, min: 10, max: 95, description: "压缩阈值", source: "default" },
     ],
     groups: [],
+  },
+  "/api/settings/export": {
+    version: 1,
+    exported_at: "2026-01-01T00:00:00Z",
+    settings: { "tools.allow_risk": "low" },
+  },
+  "/api/settings/import": { items: [], imported: { mode: "merge", applied: 1 } },
+  "/api/settings/reset": { items: [] },
+  "/api/settings/presets": {
+    presets: [
+      { id: "default", name: "恢复默认", description: "白名单设置项恢复内置默认值", settings: { "tools.allow_risk": "medium" } },
+      { id: "strict_security", name: "严格安全", description: "更保守的安全参数", settings: { "tools.allow_risk": "low" } },
+    ],
+    keys: ["tools.allow_risk"],
+  },
+  "/api/settings/presets/default/apply": {
+    preset: "default",
+    dry_run: true,
+    changes: [{ key: "tools.allow_risk", from: "low", to: "medium" }],
+    applied: false,
+  },
+  "/api/settings/presets/strict_security/apply": {
+    preset: "strict_security",
+    dry_run: true,
+    changes: [{ key: "tools.allow_risk", from: "medium", to: "low" }],
+    applied: false,
   },
   "/api/model-profiles": { profiles: [] },
   "/api/roles": { bindings: [], chains: {} },
@@ -364,8 +395,21 @@ const fixtures = {
     error: null,
     created_at: "2026-01-01T00:00:00Z",
   },
-  "/api/memory": { entries: [] },
-  "/api/memory/graph": { nodes: [], edges: [] },
+  "/api/memory": {
+    entries: [
+      { id: "mem_1", scope: "long_term", kind: "fact", status: "candidate", text: "演示候选事实" },
+    ],
+  },
+  "/api/memory/graph": {
+    nodes: [{ name: "wind-chalk", aliases: ["wc"] }],
+    edges: [{ subject: "wind-chalk", predicate: "uses", object: "sqlite", text: "wind-chalk uses sqlite" }],
+  },
+  "/api/memory/recalls": {
+    recalls: [
+      { id: "rc_1", session_id: "s_1", run_id: "r_1", query: "演示查询", injected_ids: ["mem_1"], candidates_count: 2, injected_count: 1, block_tokens: 12, created_at: "2026-01-01T00:00:00Z" },
+    ],
+  },
+  "/api/memory/bulk": { action: "accept", applied: 1, failed: 0, results: [] },
   "/api/approvals": { approvals: [] },
   "/api/questions": { questions: [] },
   "/api/skills": { resources: [] },
@@ -480,6 +524,13 @@ function collectButtons(node, out = []) {
   return out;
 }
 
+function findAll(node, predicate, out = []) {
+  if (!node) return out;
+  if (predicate(node)) out.push(node);
+  for (const child of node.children || []) findAll(child, predicate, out);
+  return out;
+}
+
 function findForm(node) {
   let current = node;
   while (current) {
@@ -513,9 +564,12 @@ async function main() {
     "#/notify",
     "#/memory",
     "#/diagnostics",
+    "#/channel",
     "#/channel/s_1",
+    "#/replay",
     "#/replay/r_1",
     "#/plan/s_1",
+    "#/review",
     "#/settings",
   ];
   for (const hash of routes) {
@@ -584,7 +638,126 @@ async function main() {
     throw new Error(`模型保存请求体不对: ${JSON.stringify(saved.body)}`);
   }
 
-  console.log(`web_smoke 通过：${routes.length} 个路由启动/点击无异常，模型保存表单已触发提交`);
+  // 回归：导航链接与路由表一致（index.html 的每一条 nav-* 都指向 ROUTES 的对应路由，反之亦然）
+  const { ROUTES, parseHash } = await import(pathToFileURL(path.join(root, "routes.js")).href);
+  const html = readFileSync(path.join(root, "..", "index.html"), "utf8");
+  const anchors = [...html.matchAll(/<a[^>]*href="#(\/[^"]*)"[^>]*id="nav-([^"]+)"/g)].map((match) => ({
+    hash: match[1],
+    nav: match[2],
+  }));
+  if (anchors.length === 0) throw new Error("index.html 没有解析到任何导航链接");
+  for (const anchor of anchors) {
+    const parsed = parseHash(`#${anchor.hash}`);
+    const route = ROUTES.find((item) => item.name === parsed.name);
+    if (!route) throw new Error(`导航 ${anchor.nav} 的 hash ${anchor.hash} 没有对应路由`);
+    if (route.nav !== anchor.nav) {
+      throw new Error(`导航 ${anchor.nav} 指向 ${anchor.hash}，但该路由高亮的是 ${route.nav}`);
+    }
+  }
+  const navIds = new Set(anchors.map((anchor) => anchor.nav));
+  for (const nav of new Set(ROUTES.map((route) => route.nav))) {
+    if (!navIds.has(nav)) throw new Error(`路由导航 ${nav} 在 index.html 里没有对应链接`);
+  }
+
+  // 回归：数据通道页不带 sessionId 也能选会话并自动加载第一条会话
+  window.location.hash = "#/channel";
+  window.dispatchEvent(new HashChangeEvent("hashchange"));
+  await tick();
+  await tick();
+  if (!appRoot.textContent.includes("通道消息 · s_1")) {
+    throw new Error("数据通道页（#/channel）没有自动选中会话并加载");
+  }
+
+  // 回归：运行回放页不带 runId 时显示运行选择器（#/replay 导航入口可用）
+  window.location.hash = "#/replay";
+  window.dispatchEvent(new HashChangeEvent("hashchange"));
+  await tick();
+  if (!appRoot.textContent.includes("选择要回放的运行")) {
+    throw new Error("运行回放页（#/replay）缺少运行选择器");
+  }
+
+  // 回归：任务白板拆模块后数据共享（只读看板）仍渲染，且任务是只读区分明确
+  window.location.hash = "#/tasks/s_1";
+  window.dispatchEvent(new HashChangeEvent("hashchange"));
+  await tick();
+  if (!appRoot.textContent.includes("数据共享（只读看板）")) {
+    throw new Error("任务白板缺少「数据共享（只读看板）」区块");
+  }
+  if (!appRoot.textContent.includes("子代理（独立子会话并行执行）")) {
+    throw new Error("任务白板缺少子代理面板（拆模块后未挂载？）");
+  }
+
+  // 回归：诊断页健康卡片展示 config_issues（0.2.0 配置体检）
+  window.location.hash = "#/diagnostics";
+  window.dispatchEvent(new HashChangeEvent("hashchange"));
+  await tick();
+  if (!appRoot.textContent.includes("roles.judge")) {
+    throw new Error("诊断页没有展示 /api/health 的 config_issues");
+  }
+
+  // 回归：设置页预设列表 + 预览差异（dry_run 请求 + 变更列表渲染）
+  window.location.hash = "#/settings";
+  window.dispatchEvent(new HashChangeEvent("hashchange"));
+  await tick();
+  if (!appRoot.textContent.includes("严格安全")) {
+    throw new Error("设置页没有加载预设列表（GET /api/settings/presets）");
+  }
+  const previewButton = findAll(
+    appRoot,
+    (node) => node.tagName === "BUTTON" && node.textContent === "预览差异",
+  )[0];
+  const presetSelect = findAll(
+    appRoot,
+    (node) =>
+      node.tagName === "SELECT" &&
+      (node.children || []).some((option) => option.value === "strict_security"),
+  )[0];
+  if (!previewButton || !presetSelect) {
+    throw new Error("设置页缺少预设预览控件");
+  }
+  presetSelect.value = "strict_security";
+  calls.length = 0;
+  previewButton.click();
+  await tick();
+  const previewCall = calls.find(
+    (call) => call.path === "/api/settings/presets/strict_security/apply" && call.method === "POST",
+  );
+  if (!previewCall || previewCall.body?.dry_run !== true) {
+    throw new Error("设置页点击预览差异没有发出 dry_run 请求");
+  }
+  if (!appRoot.textContent.includes("tools.allow_risk")) {
+    throw new Error("设置页预览差异没有渲染变更列表");
+  }
+
+  // 回归：记忆页批量接受候选（勾选 → POST /api/memory/bulk）
+  window.location.hash = "#/memory";
+  window.dispatchEvent(new HashChangeEvent("hashchange"));
+  await tick();
+  if (!appRoot.textContent.includes("最近召回")) {
+    throw new Error("记忆页缺少最近召回卡片");
+  }
+  const pick = findAll(
+    appRoot,
+    (node) => node.tagName === "INPUT" && node.type === "checkbox" && String(node.title || "").includes("批量"),
+  )[0];
+  const bulkAccept = findAll(
+    appRoot,
+    (node) => node.tagName === "BUTTON" && node.textContent === "批量接受",
+  )[0];
+  if (!pick || !bulkAccept) {
+    throw new Error("记忆页缺少候选批量操作控件");
+  }
+  pick.checked = true;
+  pick.dispatchEvent({ type: "change" });
+  calls.length = 0;
+  bulkAccept.click();
+  await tick();
+  const bulkCall = calls.find((call) => call.path === "/api/memory/bulk" && call.method === "POST");
+  if (!bulkCall || bulkCall.body?.action !== "accept" || !(bulkCall.body?.ids ?? []).includes("mem_1")) {
+    throw new Error("记忆页批量接受没有发出 POST /api/memory/bulk");
+  }
+
+  console.log(`web_smoke 通过：${routes.length} 个路由启动/点击无异常，模型保存、配置预设、记忆批量、诊断体检、导航一致性与通道/回放入口均已验证`);
 }
 
 main().catch((error) => {

@@ -1,6 +1,7 @@
 /* 通用设置页：
- * - 数据库路径与迁移（当前生效路径 + 系统保存对话框选新位置 + 迁移数据 + 写 config.json db_path）
- * - 全部设置项的注册表视图（按主题分组）；常用项另有专用页
+ * - 数据库路径与迁移
+ * - 配置导入 / 导出、预设、恢复默认（0.2.0）
+ * - 其余未归属专用页的设置项（每个键只在一个页面出现）
  */
 
 import { api } from "../api.js";
@@ -11,32 +12,240 @@ export function mountSettings(root) {
   const container = preparePage(
     root,
     "通用设置",
-    "数据库路径与数据迁移，以及全部设置项的注册表视图（默认值 / 校验范围由后端 registry 给出）。常用项已拆到专用页：模型、工具、审批与安全、提示资源、管理器与预算。",
+    "数据库路径与数据迁移、配置导出/导入/预设，以及未归属专用页的设置项。工具/审批与安全、提示资源、管理器与预算、记忆、子代理等已拆到左侧对应页面。",
   );
 
   mountDatabaseCard(container);
 
+  // 刷新回调集合：数据卡片操作与设置表单保存/恢复默认后都能互相刷新
+  const reloads = [];
+  mountDataCard(container, reloads);
+
+  // 已归属专用页的前缀（通用设置页不再重复展示）：
+  // - tools.* / loop.* / escalation.*：工具页 / 审批与安全页 / 管理器与预算页
+  // - context.compaction.* / limits.* / memory.* / prompts.* / planning.* / judge.* / executor.*：管理器与预算等专用页
+  const ownedPrefixes = [
+    "tools.",
+    "context.compaction.",
+    "limits.",
+    "memory.",
+    "prompts.",
+    "planning.",
+    "judge.",
+    "executor.",
+    "loop.",
+    "escalation.",
+  ];
   const groups = [
     { title: "工作空间", prefixes: ["workspace."] },
     { title: "子代理", prefixes: ["subagents."] },
-    { title: "上下文压缩", prefixes: ["context."] },
-    { title: "限额与预算", prefixes: ["limits."] },
-    { title: "工具与审批", prefixes: ["tools."] },
     { title: "通知", prefixes: ["notify."] },
     { title: "模型记录", prefixes: ["llm.records."] },
-    { title: "循环与升级", prefixes: ["loop.", "escalation."] },
-    { title: "记忆与提示资源", prefixes: ["memory.", "prompts."] },
-    { title: "规划 / 评估 / 执行器", prefixes: ["planning.", "judge.", "executor."] },
   ];
   const known = groups.flatMap((group) => group.prefixes);
   const sections = groups.concat([
     {
-      title: "其他设置",
-      match: (item) => !known.some((prefix) => item.key.startsWith(prefix)),
+      title: "其余设置",
+      hint: "未归属专用页的设置项（上下文工具输出折叠等）。已迁移的项请看左侧对应页面。",
+      match: (item) =>
+        !known.some((prefix) => item.key.startsWith(prefix)) &&
+        !ownedPrefixes.some((prefix) => item.key.startsWith(prefix)),
     },
   ]);
-  renderSettingsSections(container, sections);
+  renderSettingsSections(container, sections).then((reload) => reloads.push(reload));
   return () => {};
+}
+
+/// 配置导出 / 导入 / 预设 / 全部恢复默认（0.2.0）。`reloads`: 共享刷新回调数组。
+function mountDataCard(container, reloads) {
+  const card = el("section", "card");
+  card.append(el("h3", null, "配置导出 / 导入 / 预设"));
+  card.append(
+    el(
+      "p",
+      "hint",
+      "导出的是 SQLite 中已修改的设置项（不含模型 profile、密钥、审批/硬拒规则以外的密钥数据）。导入会先全量校验，任一键非法则整体拒绝、零改动；预设只改白名单键，不碰审批/硬拒规则、目标范围、模型与角色绑定。",
+    ),
+  );
+  const notice = el("div");
+
+  // 导出行
+  const exportRow = el("div", "form-actions");
+  const exportButton = el("button", null, "导出设置（JSON）");
+  const resetAllButton = el("button", "danger", "全部恢复默认");
+  exportRow.append(exportButton, resetAllButton);
+  card.append(exportRow);
+
+  // 导入行
+  const importRow = el("div", "form-actions");
+  const fileInput = document.createElement("input");
+  fileInput.type = "file";
+  fileInput.accept = ".json,application/json";
+  const modeSelect = document.createElement("select");
+  for (const [value, label] of [
+    ["merge", "合并（只覆盖文件里的键）"],
+    ["replace", "替换（先清空全部设置覆盖）"],
+  ]) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    modeSelect.append(option);
+  }
+  const importButton = el("button", "primary", "导入设置");
+  importRow.append(fileInput, modeSelect, importButton);
+  card.append(el("div", "hint", "导入文件格式：导出的 JSON（含 settings 字段）或直接的键值对象。"), importRow);
+
+  // 预设行
+  const presetRow = el("div", "form-actions");
+  const presetSelect = document.createElement("select");
+  const previewButton = el("button", null, "预览差异");
+  const applyButton = el("button", "primary", "应用预设");
+  presetRow.append(presetSelect, previewButton, applyButton);
+  const diffBox = el("div", "rule-list");
+  card.append(el("div", "hint", "预设（白名单键）"), presetRow, diffBox, notice);
+  container.append(card);
+
+  exportButton.addEventListener("click", async () => {
+    try {
+      const payload = await api.exportSettings();
+      const text = JSON.stringify(payload, null, 2);
+      const fileName = `wind-chalk-settings-${String(payload.exported_at ?? "").slice(0, 10) || "export"}.json`;
+      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        const blob = new Blob([text], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = fileName;
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+      }
+      showNotice(
+        notice,
+        "ok",
+        `已导出 ${Object.keys(payload.settings ?? {}).length} 项配置（${fileName}）`,
+      );
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  });
+
+  resetAllButton.addEventListener("click", async () => {
+    if (!window.confirm("确认把全部设置项恢复为内置默认？（模型 profile、角色绑定、审批规则不受影响）")) {
+      return;
+    }
+    try {
+      await api.resetSettings();
+      showNotice(notice, "ok", "已恢复全部默认值");
+      await refresh();
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  });
+
+  importButton.addEventListener("click", async () => {
+    const file = fileInput.files?.[0];
+    if (!file) {
+      showNotice(notice, "bad", "请先选择要导入的 JSON 文件");
+      return;
+    }
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const settings = parsed?.settings ?? parsed;
+      if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+        showNotice(notice, "bad", "文件内容需要是 { settings: { key: value } } 或键值对象");
+        return;
+      }
+      const payload = await api.importSettings(settings, modeSelect.value);
+      const info = payload.imported ?? {};
+      showNotice(notice, "ok", `已导入 ${info.applied ?? Object.keys(settings).length} 项（${info.mode ?? modeSelect.value}）`);
+      fileInput.value = "";
+      await refresh();
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  });
+
+  presetSelect.addEventListener("change", () => {
+    diffBox.textContent = "";
+  });
+
+  previewButton.addEventListener("click", async () => {
+    const id = presetSelect.value;
+    if (!id) {
+      return;
+    }
+    try {
+      const payload = await api.applyPreset(id, true);
+      renderDiff(payload.changes ?? []);
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  });
+
+  applyButton.addEventListener("click", async () => {
+    const id = presetSelect.value;
+    if (!id) {
+      showNotice(notice, "bad", "请先选择预设");
+      return;
+    }
+    if (!window.confirm(`确认应用预设「${presetSelect.options?.[presetSelect.selectedIndex]?.textContent ?? id}」？`)) {
+      return;
+    }
+    try {
+      const payload = await api.applyPreset(id, false);
+      showNotice(notice, "ok", `已应用预设 ${id}（变更 ${(payload.changes ?? []).length} 项）`);
+      renderDiff(payload.changes ?? []);
+      await refresh();
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  });
+
+  async function refresh() {
+    for (const reload of reloads) {
+      await reload();
+    }
+  }
+
+  function renderDiff(changes) {
+    diffBox.textContent = "";
+    if (changes.length === 0) {
+      diffBox.append(el("div", "hint", "当前配置与预设一致，无需变更"));
+      return;
+    }
+    for (const change of changes) {
+      const row = el("div", "rule-row");
+      row.append(
+        el("strong", null, change.key),
+        el("span", "rule-detail", `${JSON.stringify(change.from)} → ${JSON.stringify(change.to)}`),
+      );
+      diffBox.append(row);
+    }
+  }
+
+  // 预设列表
+  api
+    .settingsPresets()
+    .then((payload) => {
+      const presets = payload.presets ?? [];
+      presetSelect.textContent = "";
+      for (const preset of presets) {
+        const option = document.createElement("option");
+        option.value = preset.id;
+        option.textContent = `${preset.name}（${preset.id}）`;
+        presetSelect.append(option);
+      }
+      presetSelect.title = presets.map((preset) => `${preset.id}: ${preset.description ?? ""}`).join("\n");
+    })
+    .catch((error) => showNotice(notice, "bad", describeError(error)));
+
+  // 复制文件也可以直接经「选择文件」导入；对话框只允许 .json
+  fileInput.addEventListener("change", () => {
+    showNotice(notice, "", "");
+  });
 }
 
 /// 数据库路径 + 迁移到新路径（复制 SQLite 快照 + 写 config.json db_path，重启生效）。

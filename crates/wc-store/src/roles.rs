@@ -124,6 +124,31 @@ impl SqliteStore {
         }
         Ok(())
     }
+
+    /// 只列出 DB 中的设置覆盖项（不含注册表默认值）。
+    pub async fn settings_overrides(&self) -> Result<Vec<(String, serde_json::Value)>> {
+        self.db().run(read_config_overrides).await
+    }
+
+    /// 删除设置覆盖项（恢复注册表默认）；`keys` 为空 = 清空全部设置覆盖。
+    pub async fn reset_settings(&self, keys: &[String]) -> Result<()> {
+        let keys: Vec<String> = keys.to_vec();
+        self.db()
+            .run(move |conn| {
+                if keys.is_empty() {
+                    conn.execute("DELETE FROM config_kv WHERE key LIKE 'setting:%'", [])?;
+                } else {
+                    for key in &keys {
+                        conn.execute(
+                            "DELETE FROM config_kv WHERE key = ?1",
+                            params![format!("setting:{key}")],
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
 }
 
 fn read_config_overrides(conn: &mut Connection) -> Result<Vec<(String, serde_json::Value)>> {

@@ -205,6 +205,10 @@ impl AgentStore for SqliteAgentStore {
                 revision: plan.revision,
                 status: plan.status,
                 analysis: plan.analysis,
+                scope_snapshot_json: plan.scope_snapshot_json,
+                goal_status: plan.goal_status,
+                loop_count: plan.loop_count,
+                goal_criteria_json: plan.goal_criteria_json,
                 nodes: plan
                     .nodes
                     .into_iter()
@@ -216,6 +220,10 @@ impl AgentStore for SqliteAgentStore {
                         depends_on: node.depends_on,
                         tool_hint: node.tool_hint,
                         acceptance_json: node.acceptance_json,
+                        intent_json: node.intent_json,
+                        asset_ids: node.asset_ids,
+                        verdict_json: node.verdict_json,
+                        attempts: node.attempts,
                         position: node.position,
                     })
                     .collect(),
@@ -232,6 +240,35 @@ impl AgentStore for SqliteAgentStore {
     ) -> Result<(), AgentError> {
         self.store
             .set_plan_status(plan_id, status, revision)
+            .await
+            .map_err(map_error)
+    }
+
+    async fn set_plan_goal(
+        &self,
+        plan_id: &str,
+        goal_status: &str,
+        loop_count: i64,
+    ) -> Result<(), AgentError> {
+        self.store
+            .set_plan_goal(plan_id, goal_status, loop_count)
+            .await
+            .map_err(map_error)
+    }
+
+    async fn add_plan_revision(
+        &self,
+        revision: wc_agent::SavePlanRevision,
+    ) -> Result<(), AgentError> {
+        self.store
+            .add_plan_revision(wc_store::NewPlanRevision {
+                plan_id: revision.plan_id,
+                revision: revision.revision,
+                loop_count: revision.loop_count,
+                reason: revision.reason,
+                gaps: revision.gaps,
+                changes_json: revision.changes_json,
+            })
             .await
             .map_err(map_error)
     }
@@ -258,6 +295,10 @@ impl AgentStore for SqliteAgentStore {
             revision: row.revision,
             status: row.status,
             analysis: row.analysis,
+            scope_snapshot_json: row.scope_snapshot_json,
+            goal_status: row.goal_status,
+            loop_count: row.loop_count,
+            goal_criteria_json: row.goal_criteria_json,
             nodes: row
                 .nodes
                 .into_iter()
@@ -269,6 +310,9 @@ impl AgentStore for SqliteAgentStore {
                     depends_on: node.depends_on,
                     tool_hint: node.tool_hint,
                     acceptance_json: node.acceptance_json,
+                    intent_json: node.intent_json,
+                    asset_ids: node.asset_ids,
+                    verdict_json: node.verdict_json,
                     attempts: node.attempts,
                     position: node.position,
                 })

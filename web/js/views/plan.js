@@ -9,6 +9,7 @@ const STATUS_LABELS = {
   done: "完成",
   failed: "失败",
   skipped: "跳过",
+  superseded: "已废弃",
 };
 
 function acceptanceText(acceptanceJson) {
@@ -32,6 +33,24 @@ function acceptanceText(acceptanceJson) {
     return "待后续节点或人工";
   } catch {
     return acceptanceJson;
+  }
+}
+
+function intentText(intentJson) {
+  if (!intentJson) {
+    return null;
+  }
+  try {
+    const intent = JSON.parse(intentJson);
+    const parts = [];
+    if (intent.hypothesis) parts.push(`假设：${intent.hypothesis}`);
+    if (intent.vuln_class) parts.push(`类别：${intent.vuln_class}`);
+    if (intent.verify_method) parts.push(`验证：${intent.verify_method}`);
+    if (intent.evidence_required) parts.push(`证据：${intent.evidence_required}`);
+    if (intent.severity) parts.push(`严重度：${intent.severity}`);
+    return parts.length ? parts.join("；") : null;
+  } catch {
+    return intentJson;
   }
 }
 
@@ -81,6 +100,13 @@ export function mountPlan(root, options) {
   const planBox = document.createElement("div");
   planCard.append(planTitle, planBox);
 
+  const revisionCard = document.createElement("section");
+  revisionCard.className = "card";
+  const revisionTitle = document.createElement("h3");
+  revisionTitle.textContent = "重规划记录";
+  const revisionBox = document.createElement("div");
+  revisionCard.append(revisionTitle, revisionBox);
+
   const evalCard = document.createElement("section");
   evalCard.className = "card";
   const evalTitle = document.createElement("h3");
@@ -95,7 +121,7 @@ export function mountPlan(root, options) {
   const evidenceBox = document.createElement("div");
   evidenceCard.append(evidenceTitle, evidenceBox);
 
-  container.append(head, planCard, evalCard, evidenceCard);
+  container.append(head, planCard, revisionCard, evalCard, evidenceCard);
   root.append(container);
 
   function renderPlan(plan) {
@@ -129,6 +155,13 @@ export function mountPlan(root, options) {
       if (node.depends_on?.length) {
         parts.push(`依赖 ${node.depends_on.join(",")}`);
       }
+      const intent = intentText(node.intent_json);
+      if (intent) {
+        parts.push(`意图：${intent}`);
+      }
+      if (node.asset_ids?.length) {
+        parts.push(`锚定资产 ${node.asset_ids.join(",")}`);
+      }
       const verdict = verdictSummary(node.verdict_json);
       if (verdict) {
         parts.push(`判定：${verdict}`);
@@ -136,6 +169,47 @@ export function mountPlan(root, options) {
       detail.textContent = parts.join(" · ");
       row.append(name, status, detail);
       planBox.append(row);
+    }
+  }
+
+  function renderRevisions(revisions) {
+    revisionBox.textContent = "";
+    if (!revisions?.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "还没有重规划记录（目标未达成且开启 planning.max_loops 时会出现）。";
+      revisionBox.append(empty);
+      return;
+    }
+    for (const row of revisions) {
+      const line = document.createElement("div");
+      line.className = "profile-row";
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = `revision ${row.revision}`;
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = `第 ${row.loop_count} 轮`;
+      const detail = document.createElement("span");
+      detail.className = "tag";
+      const parts = [row.reason];
+      if (row.gaps?.length) {
+        parts.push(`gaps：${row.gaps.join("；")}`);
+      }
+      if (row.changes_json) {
+        try {
+          const changes = JSON.parse(row.changes_json);
+          const added = (changes.added ?? []).join(",") || "无";
+          const dropped = (changes.dropped ?? []).join(",") || "无";
+          const modified = (changes.modified ?? []).join(",") || "无";
+          parts.push(`新增 ${added} · 修改 ${modified} · 废弃 ${dropped}`);
+        } catch {
+          parts.push(row.changes_json);
+        }
+      }
+      detail.textContent = parts.join(" · ");
+      line.append(name, badge, detail);
+      revisionBox.append(line);
     }
   }
 
@@ -211,6 +285,7 @@ export function mountPlan(root, options) {
         api.sessionEvidence(sessionId),
       ]);
       renderPlan(planPayload.plan);
+      renderRevisions(planPayload.revisions ?? []);
       renderEvaluations(planPayload.evaluations);
       renderEvidence(evidencePayload.evidence);
       hint.textContent = `压缩记录 ${planPayload.compactions?.length ?? 0} 条`;

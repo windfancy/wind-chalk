@@ -35,7 +35,7 @@ export function mountManagers(root) {
     },
     {
       title: "规划与验收管理器",
-      hint: "planning.enabled 且显式绑定 planner 角色才会生成计划；judge 必须显式绑定；judge.send_evidence_body 控制是否把证据正文交给 judge。",
+      hint: "planning.enabled 且 planner 角色可用才生成计划；goal 未达成时按 planning.max_loops 做增量重规划（0=关闭），planning.goal_eval_enabled 控制是否调用 judge 做 goal 级评估；judge.send_evidence_body 控制是否把证据正文交给 judge。",
       prefixes: ["planning.", "judge.", "executor."],
     },
     {

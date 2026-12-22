@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 use wc_agent::plan::{Acceptance, NodeKind};
 use wc_agent::{
     AgentError, AgentStore, DeltaBus, EvidenceRef, MessageRecord, QueuedInputRecord, RunSpec,
-    SaveCompaction, SaveEvaluation, SaveEvidence, SavePlan, SavePlanNode, SavedPlan, SavedPlanNode,
-    ToolCallRecord, UsageEntry, execute,
+    SaveCompaction, SaveEvaluation, SaveEvidence, SavePlan, SavePlanNode, SavePlanRevision,
+    SavedPlan, SavedPlanNode, ToolCallRecord, UsageEntry, execute,
 };
 use wc_channel::{ChannelBus, ChannelError, ChannelStore, ChannelWriter};
 use wc_core::profile::{CacheMode, Caps, ModelProfile, Protocol};
@@ -133,9 +133,18 @@ struct AgentMemory {
     evaluations: Mutex<Vec<SaveEvaluation>>,
     compactions: Mutex<Vec<SaveCompaction>>,
     checkpoints: Mutex<HashMap<String, String>>,
+    revisions: Mutex<Vec<SavePlanRevision>>,
 }
 
 impl AgentMemory {
+    /// 预置一条真实证据（用于让 judge 有证据可引用，从而测试编造引用被拒）。
+    fn seed_evidence(self: &Arc<Self>, run_id: &str, id: &str) {
+        self.evidence_ids
+            .lock()
+            .unwrap()
+            .push((id.to_string(), run_id.to_string()));
+    }
+
     fn with_user(text: &str) -> Arc<Self> {
         let store = Arc::new(Self::default());
         store.messages.lock().unwrap().push(MessageRecord {
@@ -168,6 +177,10 @@ impl AgentMemory {
 
     fn evaluations(&self) -> Vec<SaveEvaluation> {
         self.evaluations.lock().unwrap().clone()
+    }
+
+    fn revisions(&self) -> Vec<SavePlanRevision> {
+        self.revisions.lock().unwrap().clone()
     }
 
     fn compactions(&self) -> Vec<SaveCompaction> {
@@ -273,6 +286,24 @@ impl AgentStore for AgentMemory {
         Ok(())
     }
 
+    async fn set_plan_goal(
+        &self,
+        plan_id: &str,
+        goal_status: &str,
+        loop_count: i64,
+    ) -> Result<(), AgentError> {
+        if let Some(plan) = self.plans.lock().unwrap().get_mut(plan_id) {
+            plan.goal_status = Some(goal_status.to_string());
+            plan.loop_count = loop_count;
+        }
+        Ok(())
+    }
+
+    async fn add_plan_revision(&self, revision: SavePlanRevision) -> Result<(), AgentError> {
+        self.revisions.lock().unwrap().push(revision);
+        Ok(())
+    }
+
     async fn set_node_status(
         &self,
         plan_id: &str,
@@ -307,6 +338,10 @@ impl AgentStore for AgentMemory {
             revision: plan.revision,
             status: plan.status.clone(),
             analysis: plan.analysis.clone(),
+            scope_snapshot_json: plan.scope_snapshot_json.clone(),
+            goal_status: plan.goal_status.clone(),
+            loop_count: plan.loop_count,
+            goal_criteria_json: plan.goal_criteria_json.clone(),
             nodes: plan
                 .nodes
                 .iter()
@@ -323,6 +358,9 @@ impl AgentStore for AgentMemory {
                         depends_on: node.depends_on.clone(),
                         tool_hint: node.tool_hint.clone(),
                         acceptance_json: node.acceptance_json.clone(),
+                        intent_json: node.intent_json.clone(),
+                        asset_ids: node.asset_ids.clone(),
+                        verdict_json: node.verdict_json.clone(),
                         attempts,
                         position: node.position,
                     }
@@ -638,7 +676,10 @@ async fn failing_check_retries_once_then_marks_node_failed_and_run_failed() {
 
     let agent_store = AgentMemory::with_user("做点什么");
     let rig = rig(agent_store.clone());
-    let outcome = execute(spec(&rig, executor.clone(), runtime)).await;
+    let mut run_spec = spec(&rig, executor.clone(), runtime);
+    // 旧单次计划行为（0.3.2 起默认 max_loops=3 会在未达成时触发 goal 评估/重规划）
+    run_spec.max_plan_loops = 0;
+    let outcome = execute(run_spec).await;
     assert_eq!(outcome.status, "failed");
     assert!(outcome.error.unwrap().contains("C1"), "错误应指出失败节点");
     assert_eq!(executor.calls().len(), 0, "check 节点不需要 executor");
@@ -681,6 +722,10 @@ async fn resume_skips_completed_nodes_and_runs_only_the_remaining_one() {
             revision: 0,
             status: "active".into(),
             analysis: None,
+            scope_snapshot_json: None,
+            goal_status: Some("pending".into()),
+            loop_count: 0,
+            goal_criteria_json: None,
             nodes: vec![
                 SavePlanNode {
                     node_key: "T1".into(),
@@ -692,6 +737,10 @@ async fn resume_skips_completed_nodes_and_runs_only_the_remaining_one() {
                     acceptance_json: Some(
                         r#"{"kind":"command","command":"echo ok","expect_exit":0}"#.into(),
                     ),
+                    intent_json: None,
+                    asset_ids: vec![],
+                    verdict_json: None,
+                    attempts: 0,
                     position: 0,
                 },
                 SavePlanNode {
@@ -704,6 +753,12 @@ async fn resume_skips_completed_nodes_and_runs_only_the_remaining_one() {
                     acceptance_json: Some(
                         r#"{"kind":"command","command":"echo ok","expect_exit":0}"#.into(),
                     ),
+                    intent_json: Some(
+                        r#"{"hypothesis":"续跑节点假设","vuln_class":"exposure","verify_method":"检查备份文件可下载","evidence_required":"下载响应原文"}"#.into(),
+                    ),
+                    asset_ids: vec!["asset_resume".into()],
+                    verdict_json: None,
+                    attempts: 0,
                     position: 1,
                 },
             ],
@@ -733,6 +788,17 @@ async fn resume_skips_completed_nodes_and_runs_only_the_remaining_one() {
     let instructions = rig.channel_store.with_kind("instruction.issued");
     assert_eq!(instructions.len(), 1);
     assert_eq!(instructions[0].payload["task_id"], "T2");
+    let instruction_text = instructions[0].payload["instruction"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        instruction_text.contains("攻击意图：假设：续跑节点假设"),
+        "恢复后仍渲染攻击意图: {instruction_text}"
+    );
+    assert!(
+        instruction_text.contains("锚定资产：asset_resume"),
+        "恢复后仍渲染锚定资产: {instruction_text}"
+    );
     // 恢复提示
     let notices = rig.channel_store.with_kind("notice");
     assert!(
@@ -754,7 +820,7 @@ async fn manual_acceptance_judged_by_cloud_needs_real_evidence_refs() {
             "objective": "写文档并语义验收",
             "nodes": [
                 { "id": "T1", "title": "写文档", "kind": "work", "depends_on": [],
-                  "acceptance": { "kind": "manual" } }
+                  "acceptance": { "kind": "manual", "criteria": "报告包含明确结论且字节数不少于200" } }
             ]
         }))],
     ));
@@ -773,8 +839,12 @@ async fn manual_acceptance_judged_by_cloud_needs_real_evidence_refs() {
     let runtime = runtime_with(executor.clone(), Some(planner), Some(judge.clone()));
 
     let agent_store = AgentMemory::with_user("写文档");
+    agent_store.seed_evidence("r_1", "ev_real");
     let rig = rig(agent_store.clone());
-    let outcome = execute(spec(&rig, executor.clone(), runtime)).await;
+    let mut run_spec = spec(&rig, executor.clone(), runtime);
+    // 旧单次计划行为：不触发 goal 级 judge / 重规划
+    run_spec.max_plan_loops = 0;
+    let outcome = execute(run_spec).await;
     assert_eq!(outcome.status, "failed", "无有效证据引用的 judge 不得通过");
 
     assert_eq!(judge.calls().len(), 2, "judge 被调用了两次（两次尝试）");
@@ -842,7 +912,9 @@ fn acceptance_kinds_round_trip_through_json() {
             path: "dist/app".into(),
             min_bytes: Some(1024),
         },
-        Acceptance::Manual,
+        Acceptance::Manual {
+            criteria: "报告包含端口清单且不少于200字节".into(),
+        },
         Acceptance::Deferred,
     ] {
         let text = serde_json::to_string(&acceptance).unwrap();
@@ -859,5 +931,316 @@ fn acceptance_kinds_round_trip_through_json() {
         }
         .is_deterministic()
     );
-    assert!(!Acceptance::Manual.is_deterministic());
+    assert!(
+        !Acceptance::Manual {
+            criteria: "报告包含端口清单且不少于200字节".into()
+        }
+        .is_deterministic()
+    );
+}
+
+#[tokio::test]
+async fn manual_acceptance_must_carry_judgeable_criteria() {
+    // 0.1.1：无判据的 manual 计划必须被 parse_plan 拒绝（planner 会修复重试），
+    // 不允许生成"无法判定"的节点再让 judge 失败。
+    let bare = serde_json::json!({
+        "objective": "语义验收判据校验",
+        "nodes": [
+            { "id": "T1", "title": "对服务做版本识别", "kind": "work", "depends_on": [],
+              "acceptance": { "kind": "manual" } }
+        ]
+    });
+    let plan: wc_agent::plan::Plan = serde_json::from_value(bare).unwrap();
+    let err = wc_agent::plan::parse_plan(plan, wc_agent::plan::MAX_PLAN_NODES).unwrap_err();
+    assert!(
+        err.to_string().contains("manual 验收缺少可判定判据"),
+        "无判据的 manual 应被拒: {err}"
+    );
+
+    // 带判据的计划应通过校验，并把判据写进 acceptance.summary()。
+    let with_criteria = serde_json::json!({
+        "objective": "语义验收判据校验",
+        "nodes": [
+            { "id": "T1", "title": "对服务做版本识别", "kind": "work", "depends_on": [],
+              "acceptance": { "kind": "manual", "criteria": "报告含所有开放端口清单且字节数不少于200" } }
+        ]
+    });
+    let plan: wc_agent::plan::Plan = serde_json::from_value(with_criteria).unwrap();
+    let plan = wc_agent::plan::parse_plan(plan, wc_agent::plan::MAX_PLAN_NODES).unwrap();
+    let summary = plan.nodes[0].acceptance.as_ref().unwrap().summary();
+    assert!(
+        summary.contains("报告含所有开放端口清单且字节数不少于200"),
+        "判据应进入验收摘要供 judge 使用: {summary}"
+    );
+}
+
+#[tokio::test]
+async fn planner_anchors_intent_and_assets_from_session_context() {
+    let plan_context = serde_json::json!({
+        "scope_entries": ["example.com"],
+        "scope_mode": "approval",
+        "assets": [
+            {"id": "asset_order", "kind": "endpoint", "value": "https://example.com/api/order", "label": "订单接口",
+             "facts": [{"fact_type": "fingerprint", "value": "nginx/1.24"}]}
+        ],
+        "uncovered_assets": [
+            {"id": "asset_order", "kind": "endpoint", "value": "https://example.com/api/order"}
+        ],
+        "findings": [
+            {"id": "f_1", "kind": "insight", "content": "登录态可复用"}
+        ],
+        "coverage": {"assets_total": 1, "covered": 0, "uncovered": 1}
+    });
+    let env: Arc<dyn wc_tools::ToolEnv> = Arc::new(
+        wc_tools::FakeToolEnv::default().with_response("plan_context", plan_context),
+    );
+
+    let planner = Arc::new(FakeProvider::new(
+        "planner-model",
+        vec![plan_reply(serde_json::json!({
+            "objective": "验证订单接口越权",
+            "analysis": "已有订单端点与低权会话",
+            "nodes": [
+                { "id": "T1", "title": "三视角对比订单详情", "kind": "work", "depends_on": [],
+                  "intent": {
+                    "hypothesis": "低权用户可读取他人订单",
+                    "vuln_class": "idor",
+                    "verify_method": "用低权 token 重放 /api/order/1001 对比响应",
+                    "evidence_required": "三视角请求与响应原文",
+                    "severity": "high"
+                  },
+                  "asset_ids": ["asset_order"],
+                  "acceptance": { "kind": "command", "command": "echo ok", "expect_exit": 0 } }
+            ]
+        }))],
+    ));
+    let executor = Arc::new(FakeProvider::new(
+        "exec-model",
+        vec![FakeReply::text("已完成三视角对比，存在越权")],
+    ));
+    let runtime = runtime_with(executor.clone(), Some(planner.clone()), None);
+    let agent_store = AgentMemory::with_user("验证 example.com 订单接口越权");
+    let rig = rig(agent_store.clone());
+    let mut run_spec = spec(&rig, executor.clone(), runtime);
+    run_spec.env = Some(env);
+    let outcome = execute(run_spec).await;
+    assert_eq!(outcome.status, "completed", "{:?}", outcome.error);
+
+    // planner 看到授权范围 / 资产 / 未覆盖资产 / 既有发现
+    let planner_calls = planner.calls();
+    let planner_prompt = planner_calls[0].messages.last().unwrap().content.clone();
+    assert!(
+        planner_prompt.contains("asset_order | endpoint | https://example.com/api/order"),
+        "{planner_prompt}"
+    );
+    assert!(planner_prompt.contains("未覆盖资产"), "{planner_prompt}");
+    assert!(planner_prompt.contains("登录态可复用"), "{planner_prompt}");
+    assert!(
+        planner_prompt.contains("授权范围（target_scope）：example.com"),
+        "{planner_prompt}"
+    );
+
+    // 落库：意图、锚定资产、范围快照
+    let plans = agent_store.plans();
+    assert_eq!(plans.len(), 1);
+    assert!(
+        plans[0]
+            .scope_snapshot_json
+            .as_deref()
+            .unwrap()
+            .contains("example.com")
+    );
+    let node = &plans[0].nodes[0];
+    assert!(
+        node.intent_json
+            .as_deref()
+            .unwrap()
+            .contains("低权用户可读取他人订单")
+    );
+    assert_eq!(node.asset_ids, vec!["asset_order".to_string()]);
+
+    // 通道：task.created 带 intent/asset_ids，instruction 带攻击意图与资产值
+    let created = rig.channel_store.with_kind("task.created");
+    assert_eq!(created[0].payload["asset_ids"][0], "asset_order");
+    assert_eq!(created[0].payload["intent"]["vuln_class"], "idor");
+    let instructions = rig.channel_store.with_kind("instruction.issued");
+    let text = instructions[0].payload["instruction"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        text.contains("攻击意图：假设：低权用户可读取他人订单"),
+        "{text}"
+    );
+    assert!(
+        text.contains("锚定资产：asset_order（endpoint https://example.com/api/order）"),
+        "{text}"
+    );
+
+    // 执行器 system prompt 带资产图例
+    let exec_calls = executor.calls();
+    let system = exec_calls[0].messages[0].content.clone();
+    assert!(
+        system.contains("[资产清单]")
+            && system.contains("asset_order | endpoint | https://example.com/api/order"),
+        "{system}"
+    );
+}
+
+#[tokio::test]
+async fn goal_unmet_triggers_revision_and_second_round_meets_goal() {
+    let planner = Arc::new(FakeProvider::new(
+        "planner-model",
+        vec![
+            plan_reply(serde_json::json!({
+                "objective": "完成验证",
+                "nodes": [
+                    { "id": "C1", "title": "旧验收", "kind": "check", "depends_on": [],
+                      "acceptance": { "kind": "command", "command": "exit 1", "expect_exit": 0 } }
+                ]
+            })),
+            plan_reply(serde_json::json!({
+                "reason": "旧验收命令必然失败，改为正确验收",
+                "gaps": ["节点 C1 失败"],
+                "drop": ["C1"],
+                "modify": [],
+                "add": [
+                    { "id": "C2", "title": "正确验收", "kind": "check", "depends_on": [],
+                      "acceptance": { "kind": "command", "command": "echo ok", "expect_exit": 0 } }
+                ]
+            })),
+        ],
+    ));
+    let executor = Arc::new(FakeProvider::new("exec-model", vec![]));
+    let runtime = runtime_with(executor.clone(), Some(planner.clone()), None);
+    let agent_store = AgentMemory::with_user("完成验证");
+    let rig = rig(agent_store.clone());
+    let mut run_spec = spec(&rig, executor.clone(), runtime);
+    // 确定性 goal 评估驱动重规划（judge 由单测覆盖）
+    run_spec.goal_eval_enabled = false;
+    run_spec.max_plan_loops = 3;
+    let outcome = execute(run_spec).await;
+    assert_eq!(outcome.status, "completed", "{:?}", outcome.error);
+
+    // planner 被调用两次：初始规划 + 增量修订；修订 prompt 带 gaps 与节点结果
+    let planner_calls = planner.calls();
+    assert_eq!(planner_calls.len(), 2, "应有初始规划与一次增量重规划");
+    let revise_prompt = planner_calls[1].messages.last().unwrap().content.clone();
+    assert!(revise_prompt.contains("目标评估未达成"), "{revise_prompt}");
+    assert!(revise_prompt.contains("节点 C1"), "{revise_prompt}");
+    assert!(revise_prompt.contains("当前计划节点状态与结果"), "{revise_prompt}");
+
+    // 修订记录落库
+    let revisions = agent_store.revisions();
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(revisions[0].revision, 1);
+    assert_eq!(revisions[0].loop_count, 1);
+    assert!(revisions[0].reason.contains("旧验收命令必然失败"));
+    assert!(revisions[0].gaps.iter().any(|gap| gap.contains("C1")));
+    let changes = revisions[0].changes_json.as_deref().unwrap();
+    assert!(changes.contains("C2") && changes.contains("C1"), "{changes}");
+
+    // 计划状态：revision=1、loop_count=1；C1 废弃、C2 完成
+    let plans = agent_store.plans();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].revision, 1);
+    assert_eq!(plans[0].loop_count, 1);
+    let c1 = plans[0].nodes.iter().find(|node| node.node_key == "C1").unwrap();
+    let c2 = plans[0].nodes.iter().find(|node| node.node_key == "C2").unwrap();
+    assert_eq!(c1.status, "superseded");
+    assert!(c1.verdict_json.is_some(), "废弃节点保留原验收判定");
+    assert_eq!(c2.status, "pending", "重规划保存时新增节点为 pending");
+    let plan_id = plans[0].id.clone();
+    assert_eq!(agent_store.node(&plan_id, "C1").unwrap().0, "superseded");
+    assert_eq!(agent_store.node(&plan_id, "C2").unwrap().0, "done");
+
+    // 通道事件：plan.revised(revision=1) / task.created(C2) / task.status(superseded) / goal.outcome(met, loops=1)
+    let revised_events = rig.channel_store.with_kind("revised");
+    assert!(revised_events.len() >= 2, "{revised_events:?}");
+    let last_revised = revised_events.last().unwrap();
+    assert_eq!(last_revised.payload["revision"], 1);
+    assert!(last_revised.payload["reason"].as_str().unwrap().contains("旧验收"));
+    assert!(!last_revised.payload["gaps"].as_array().unwrap().is_empty());
+    let created = rig.channel_store.with_kind("task.created");
+    assert!(created.iter().any(|msg| msg.payload["task_id"] == "C2"));
+    let statuses = rig.channel_store.with_kind("task.status");
+    assert!(
+        statuses
+            .iter()
+            .any(|msg| msg.payload["task_id"] == "C1" && msg.payload["status"] == "superseded"),
+        "{statuses:?}"
+    );
+    let outcome_events = rig.channel_store.with_kind("goal.outcome");
+    assert_eq!(outcome_events.len(), 1);
+    assert_eq!(outcome_events[0].payload["outcome"], "met");
+    assert_eq!(outcome_events[0].payload["loops"], 1);
+}
+
+#[tokio::test]
+async fn max_plan_loops_zero_keeps_single_pass_behavior() {
+    let planner = Arc::new(FakeProvider::new(
+        "planner-model",
+        vec![plan_reply(serde_json::json!({
+            "objective": "完成验证",
+            "nodes": [
+                { "id": "C1", "title": "旧验收", "kind": "check", "depends_on": [],
+                  "acceptance": { "kind": "command", "command": "exit 1", "expect_exit": 0 } }
+            ]
+        }))],
+    ));
+    let executor = Arc::new(FakeProvider::new("exec-model", vec![]));
+    let runtime = runtime_with(executor.clone(), Some(planner.clone()), None);
+    let agent_store = AgentMemory::with_user("完成验证");
+    let rig = rig(agent_store.clone());
+    let mut run_spec = spec(&rig, executor.clone(), runtime);
+    run_spec.max_plan_loops = 0;
+    let outcome = execute(run_spec).await;
+    assert_eq!(outcome.status, "failed");
+    assert_eq!(planner.calls().len(), 1, "max_loops=0 不应重规划");
+    assert!(agent_store.revisions().is_empty());
+    let plans = agent_store.plans();
+    assert_eq!(plans[0].revision, 0);
+    assert_eq!(plans[0].loop_count, 0);
+    let outcome_events = rig.channel_store.with_kind("goal.outcome");
+    assert_eq!(outcome_events[0].payload["outcome"], "unmet");
+    assert_eq!(outcome_events[0].payload["loops"], 0);
+    assert!(
+        outcome_events[0].payload["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|gap| gap.as_str().unwrap().contains("C1"))
+    );
+}
+
+#[tokio::test]
+async fn goal_judge_can_mark_goal_met_without_replanning() {
+    let planner = Arc::new(FakeProvider::new(
+        "planner-model",
+        vec![plan_reply(serde_json::json!({
+            "objective": "完成验证",
+            "nodes": [
+                { "id": "C1", "title": "旧验收", "kind": "check", "depends_on": [],
+                  "acceptance": { "kind": "command", "command": "exit 1", "expect_exit": 0 } }
+            ]
+        }))],
+    ));
+    let executor = Arc::new(FakeProvider::new("exec-model", vec![]));
+    let judge = Arc::new(FakeProvider::new(
+        "judge-model",
+        vec![FakeReply::text(
+            r#"{"met":true,"gaps":[],"evidence_refs":["ev_1"],"reason":"目标已由证据证明"}"#,
+        )],
+    ));
+    let runtime = runtime_with(executor.clone(), Some(planner.clone()), Some(judge));
+    let agent_store = AgentMemory::with_user("完成验证");
+    let rig = rig(agent_store.clone());
+    let run_spec = spec(&rig, executor.clone(), runtime);
+    let outcome = execute(run_spec).await;
+    assert_eq!(outcome.status, "completed", "{:?}", outcome.error);
+    assert_eq!(planner.calls().len(), 1, "goal judge 判定达成后不应重规划");
+    assert!(agent_store.revisions().is_empty());
+    let outcome_events = rig.channel_store.with_kind("goal.outcome");
+    assert_eq!(outcome_events[0].payload["outcome"], "met");
+    assert_eq!(outcome_events[0].payload["source"], "judge");
+    assert_eq!(outcome_events[0].payload["loops"], 0);
 }

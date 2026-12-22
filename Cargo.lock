@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "wc-agent"
-version = "0.0.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "wc-channel"
-version = "0.0.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "serde_json",
@@ -2014,7 +2014,7 @@ dependencies = [
 
 [[package]]
 name = "wc-core"
-version = "0.0.1"
+version = "0.3.2"
 dependencies = [
  "getrandom 0.2.17",
  "serde",
@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "wc-llm"
-version = "0.0.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -2040,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "wc-server"
-version = "0.0.1"
+version = "0.3.2"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2072,7 +2072,7 @@ dependencies = [
 
 [[package]]
 name = "wc-store"
-version = "0.0.1"
+version = "0.3.2"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "wc-tools"
-version = "0.0.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -2110,6 +2110,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "wc-core",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2152,7 +2153,7 @@ dependencies = [
 
 [[package]]
 name = "wind-chalk"
-version = "0.0.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2183,6 +2184,15 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
+dependencies = [
+ "windows-targets",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets",
 ]

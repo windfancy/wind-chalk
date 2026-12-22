@@ -85,6 +85,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/settings",
             get(api::get_settings).put(api::put_settings),
         )
+        .route("/api/settings/export", get(api::export_settings))
+        .route("/api/settings/import", post(api::import_settings))
+        .route("/api/settings/reset", post(api::reset_settings))
+        .route("/api/settings/presets", get(api::list_presets))
+        .route("/api/settings/presets/{id}/apply", post(api::apply_preset))
         .route("/api/usage", get(api::get_usage))
         .route(
             "/api/notify/channels",
@@ -153,6 +158,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/memory/graph", get(api::memory_graph))
         .route("/api/memory/relate", post(api::relate_memory))
+        .route("/api/memory/recalls", get(api::list_memory_recalls))
+        .route("/api/memory/bulk", post(api::bulk_memory))
         .route(
             "/api/memory/{id}",
             patch(api::edit_memory).delete(api::delete_memory),

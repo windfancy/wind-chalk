@@ -8,12 +8,16 @@
 
 pub mod cli_tool;
 pub mod custom_tool;
+pub mod env;
 pub mod gate;
 pub mod mcp;
+pub mod net;
 pub mod output;
+pub mod rate;
 pub mod registry;
 pub mod risk;
 pub mod scope;
+pub mod sec_tools;
 pub mod target;
 pub mod tools;
 pub mod truncate;
@@ -25,12 +29,14 @@ pub use custom_tool::{
     CustomToolSpec, HttpTool, SCRIPT_RUNTIMES, ScriptTool, parse_custom_tools,
     tools_from_custom_specs,
 };
+pub use env::{FakeToolEnv, NetConfig, ToolEnv};
 pub use gate::{
     ApprovalDecision, ApprovalHandler, ApprovalMode, ApprovalRequest, ApprovalRule,
     DenyAllApprovals, Gate, GateConfig, GateOutcome, RuleEntry, ToolPolicy, args_hash,
     canonical_json, fail_closed_rule, parse_rules_strict, parse_tool_policies_strict, scope_key,
     validate_rule_entry,
 };
+pub use rate::{RateLimiter, TokenBucket};
 pub use mcp::{
     McpClient, McpServerConfig, McpTool, McpToolInfo, connect_server_tools, parse_mcp_config,
     tool_name_for,

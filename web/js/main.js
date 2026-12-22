@@ -2,24 +2,7 @@
 
 import { api, setCsrfToken } from "./api.js";
 import { onRouteChange } from "./router.js";
-import { mountAppearance } from "./views/appearance.js";
-import { mountBoard } from "./views/board.js";
-import { mountChat } from "./views/chat.js";
-import { mountChannelPage } from "./views/channel_page.js";
-import { mountDiagnostics } from "./views/diagnostics.js";
-import { mountManagers } from "./views/managers.js";
-import { mountMemory } from "./views/memory.js";
-import { mountModels } from "./views/models.js";
-import { mountNotify } from "./views/notify.js";
-import { mountLlmRecords } from "./views/llm_records.js";
-import { mountReplay } from "./views/replay.js";
-import { mountPlan } from "./views/plan.js";
-import { mountResources } from "./views/resources.js";
-import { mountRoles } from "./views/roles.js";
-import { mountSecurity } from "./views/security.js";
-import { mountSettings } from "./views/settings.js";
-import { mountTools } from "./views/tools.js";
-import { mountUsage } from "./views/usage.js";
+import { NAV_IDS, mountRoute, navFor } from "./routes.js";
 import { loadAppearance } from "./views/ui.js";
 
 // 先应用外观（主题/主色），避免首屏闪烁
@@ -44,29 +27,20 @@ function setConnection(state) {
 }
 
 function setActiveNav(name) {
-  for (const [id, expected] of [
-    ["nav-chat", "chat"],
-    ["nav-board", "tasks"],
-    ["nav-usage", "usage"],
-    ["nav-llm-records", "llm-records"],
-    ["nav-memory", "memory"],
-    ["nav-diagnostics", "diagnostics"],
-    ["nav-models", "models"],
-    ["nav-roles", "roles"],
-    ["nav-tools", "tools"],
-    ["nav-notify", "notify"],
-    ["nav-security", "security"],
-    ["nav-resources", "resources"],
-    ["nav-managers", "managers"],
-    ["nav-appearance", "appearance"],
-    ["nav-settings", "settings"],
-  ]) {
-    const node = document.getElementById(id);
+  for (const nav of NAV_IDS) {
+    const node = document.getElementById(`nav-${nav}`);
     if (node) {
-      node.classList.toggle("active", expected === name);
+      node.classList.toggle("active", nav === name);
     }
   }
 }
+
+const routeContext = {
+  onSessionChange: (id) => {
+    window.location.hash = id ? `#/chat/${encodeURIComponent(id)}` : "#/";
+  },
+  onConnection: setConnection,
+};
 
 function renderRoute(route) {
   if (typeof dispose === "function") {
@@ -77,103 +51,8 @@ function renderRoute(route) {
     }
     dispose = null;
   }
-  if (route.name === "settings") {
-    setActiveNav("settings");
-    dispose = mountSettings(root);
-    return;
-  }
-  if (route.name === "models") {
-    setActiveNav("models");
-    dispose = mountModels(root);
-    return;
-  }
-  if (route.name === "tools") {
-    setActiveNav("tools");
-    dispose = mountTools(root);
-    return;
-  }
-  if (route.name === "security") {
-    setActiveNav("security");
-    dispose = mountSecurity(root);
-    return;
-  }
-  if (route.name === "resources") {
-    setActiveNav("resources");
-    dispose = mountResources(root);
-    return;
-  }
-  if (route.name === "managers") {
-    setActiveNav("managers");
-    dispose = mountManagers(root);
-    return;
-  }
-  if (route.name === "appearance") {
-    setActiveNav("appearance");
-    dispose = mountAppearance(root);
-    return;
-  }
-  if (route.name === "tasks") {
-    setActiveNav("tasks");
-    dispose = mountBoard(root, { sessionId: route.sessionId });
-    return;
-  }
-  if (route.name === "roles") {
-    setActiveNav("roles");
-    dispose = mountRoles(root);
-    return;
-  }
-  if (route.name === "usage") {
-    setActiveNav("usage");
-    dispose = mountUsage(root);
-    return;
-  }
-  if (route.name === "llm-records") {
-    setActiveNav("llm-records");
-    dispose = mountLlmRecords(root);
-    return;
-  }
-  if (route.name === "notify") {
-    setActiveNav("notify");
-    dispose = mountNotify(root);
-    return;
-  }
-  if (route.name === "memory") {
-    setActiveNav("memory");
-    dispose = mountMemory(root);
-    return;
-  }
-  if (route.name === "diagnostics") {
-    setActiveNav("diagnostics");
-    dispose = mountDiagnostics(root);
-    return;
-  }
-  if (route.name === "channel") {
-    setActiveNav("chat");
-    dispose = mountChannelPage(root, { sessionId: route.sessionId });
-    return;
-  }
-  if (route.name === "replay") {
-    setActiveNav("chat");
-    dispose = mountReplay(root, { runId: route.runId });
-    return;
-  }
-  if (route.name === "plan") {
-    setActiveNav("chat");
-    dispose = mountPlan(root, {
-      sessionId: route.sessionId,
-      highlightEvidence: route.highlightEvidence ?? null,
-    });
-    return;
-  }
-  setActiveNav("chat");
-  dispose = mountChat(root, {
-    sessionId: route.sessionId,
-    focusChannel: Boolean(route.focusChannel),
-    onSessionChange: (id) => {
-      window.location.hash = id ? `#/chat/${encodeURIComponent(id)}` : "#/";
-    },
-    onConnection: setConnection,
-  });
+  setActiveNav(navFor(route.name));
+  dispose = mountRoute(route, root, routeContext);
 }
 
 async function showVersion() {

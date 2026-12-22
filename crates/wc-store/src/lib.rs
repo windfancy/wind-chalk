@@ -8,6 +8,7 @@
 //! - [`store_channel`]：`ChannelStore` 的 SQLite 实现（事务内取号 + 游标推进）
 
 pub mod approvals;
+pub mod assets;
 pub mod attachments;
 pub mod auth;
 pub mod board;
@@ -23,6 +24,7 @@ pub mod notify;
 pub mod plans;
 pub mod profiles;
 pub mod questions;
+pub mod review;
 pub mod roles;
 pub mod secret;
 pub mod secrets;
@@ -31,22 +33,28 @@ pub mod subagents;
 pub mod usage;
 
 pub use approvals::{ApprovalDecisionRow, NewApprovalDecision};
-pub use attachments::{AttachmentRow, NewAttachment};
-pub use board::{
-    BoardFinding, BoardTask, BoardTaskPatch, FINDING_POE_LEVELS, FINDING_VERIFICATION_STATUSES,
-    FindingVerificationPatch, FindingVerificationRow, NewBoardFinding, NewBoardTask,
-    NewFindingVerification,
+pub use assets::{
+    ASSET_KINDS, AssetFactRow, AssetRow, NewAsset, NewAssetFact, NewTrafficRecord, TrafficRecordRow,
 };
+pub use attachments::{AttachmentRow, NewAttachment};
+pub use board::{BoardFinding, BoardTask, BoardTaskPatch, NewBoardFinding, NewBoardTask};
 pub use chat::{MessageRow, QueuedInput, RunRow, SessionRow, ToolCallRow};
 pub use db::Db;
 pub use evidence::{EvidenceRow, NewEvidence};
 pub use home::Paths;
 pub use llm_records::{LlmRecordFilter, LlmRecordRow, LlmRecordSummary, NewLlmRecord};
 pub use lock::InstanceLock;
-pub use memory::{MemoryFilter, MemoryRow, NewMemory};
+pub use memory::{MemoryFilter, MemoryRecallRow, MemoryRow, NewMemory};
 pub use notify::{NewNotifyChannel, NotifyChannelPatch, NotifyChannelRow, NotifyDeliveryRow};
-pub use plans::{NewCompaction, NewEvaluation, NewPlan, NewPlanNode, PlanNodeRow, PlanRow};
+pub use plans::{
+    NewCompaction, NewEvaluation, NewPlan, NewPlanNode, NewPlanRevision, PlanNodeRow, PlanRevisionRow,
+    PlanRow,
+};
 pub use questions::{NewQuestion, QuestionRow};
+pub use review::{
+    FINDING_POE_LEVELS, FINDING_VERIFICATION_STATUSES, FindingReview, FindingVerificationPatch,
+    FindingVerificationRow, NewFindingVerification,
+};
 pub use secrets::SecretBox;
 pub use store_channel::SqliteStore;
 pub use subagents::{NewSubagent, SUBAGENT_STATUSES, SubagentPatch, SubagentRow};

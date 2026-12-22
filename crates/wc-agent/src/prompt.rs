@@ -276,7 +276,7 @@ pub fn system_prompt_with_manifest(
          5. 工具报错时先读错误信息，必要时换个做法；不要无脑重试同一调用。\n\
          6. 回答保持简洁，说明你做了什么、结果如何。\n\
          7. 任务白板：用 task_board_list 查看任务；用 task_board_update 把当前任务置为 in_progress，完成后置为 review 并填写 result_summary（结果概要）；用 task_board_create 拆解子任务。\n\
-         8. 关键情报共享：白板会自动记录你的执行结果概要、文档摘要与路径、执行错误，以及验收器的验收结果与存在问题（用 task_board_list 查看）；发现其他影响决策的关键信息时用 board_finding_add 补充。\n\
+         8. 数据共享（只读看板）：看板会自动记录你的执行结果概要、文档摘要与路径、执行错误，以及验收器的验收结果与存在问题（用 task_board_list 查看）；发现其他影响决策的关键信息时用 board_finding_add 补充。\n\
          9. CLI / MCP / 自定义工具：按下方「已注册工具的使用说明」里的路径、参数模板与用法直接调用对应工具名（如 git-status），不要用 bash 猜测可执行文件路径。\n",
         workdir = workdir.display(),
     )

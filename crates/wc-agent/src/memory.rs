@@ -385,6 +385,22 @@ pub trait MemoryStore: Send + Sync {
 
     /// 应用 `Delete` op。
     async fn delete_entry(&self, id: &str) -> Result<bool, String>;
+
+    /// 记录一次召回注入（0.2.0：供记忆页/诊断审计）；默认忽略，存储层可覆盖。
+    async fn record_recall(&self, _record: RecallRecord) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// 记录模型决定不记的内容（0.1.1 审计留痕）；默认忽略，存储层可覆盖。
+    async fn record_skip(
+        &self,
+        _session_id: &str,
+        _run_id: Option<&str>,
+        _what: &str,
+        _reason: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// 抽取结果统计（写进 `system.notice{code:"memory.extracted"}`）。
@@ -403,6 +419,36 @@ pub struct MemoryExtraction {
 impl MemoryExtraction {
     pub fn total_written(&self) -> usize {
         self.candidates + self.updated + self.deleted
+    }
+}
+
+/// 一次召回注入的记录（写 `memory_recalls` 表，供记忆页/诊断排查）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallRecord {
+    pub session_id: String,
+    pub run_id: Option<String>,
+    pub query: String,
+    pub injected_ids: Vec<String>,
+    pub candidates_count: usize,
+    pub injected_count: usize,
+    pub block_tokens: usize,
+}
+
+/// 召回打分参数（来自设置项 `memory.recall_*`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecallOptions {
+    /// 时间衰减半衰期（天）；0 = 不做时间衰减。
+    pub half_life_days: i64,
+    /// 长期条目最低分；0 = 不过滤。
+    pub min_score: i64,
+}
+
+impl Default for RecallOptions {
+    fn default() -> Self {
+        Self {
+            half_life_days: 30,
+            min_score: 0,
+        }
     }
 }
 
@@ -492,6 +538,102 @@ pub fn order_for_recall_for_query(entries: Vec<MemoryEntry>, query: &str) -> Vec
         (group, relevance, sub)
     });
     entries
+}
+
+/// 解析 `YYYY-MM-DD`（允许带 RFC3339 时间后缀，取前 10 字符）为儒略日序号。
+fn day_number(text: &str) -> Option<i64> {
+    let head = text.get(..10)?;
+    let mut parts = head.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146097 + doe - 719468)
+}
+
+/// 长期条目召回打分：关键词命中（正文/实体与别名）+ 时间衰减 + 类型权重。
+///
+/// 分值 = 正文命中×100 + 实体/别名命中×200 + 时间衰减 0–99 + 类型权重 0–6。
+/// 同一查询下分值确定，便于单测与审计。
+fn long_term_score(
+    entry: &MemoryEntry,
+    tokens: &[String],
+    now_day: Option<i64>,
+    opts: &RecallOptions,
+) -> i64 {
+    let text_lower = entry.text.to_lowercase();
+    let entity_lower = format!(
+        "{} {}",
+        entry.entity.clone().unwrap_or_default(),
+        entry.aliases.join(" ")
+    )
+    .to_lowercase();
+    let text_hits = tokens
+        .iter()
+        .filter(|token| text_lower.contains(token.as_str()))
+        .count() as i64;
+    let entity_hits = tokens
+        .iter()
+        .filter(|token| entity_lower.contains(token.as_str()))
+        .count() as i64;
+    let keyword = text_hits * 100 + entity_hits * 200;
+    let recency = match (opts.half_life_days, day_number(&entry.updated_at), now_day) {
+        (half_life, Some(updated), Some(now)) if half_life > 0 => {
+            let age_days = (now - updated).max(0) as f64;
+            (99.0 * 0.5f64.powf(age_days / half_life as f64)).round() as i64
+        }
+        _ => 0,
+    };
+    let kind_bonus = (entry.kind.rank() as i64).min(6);
+    keyword + recency + kind_bonus
+}
+
+/// 召回排序（0.2.0）：本会话 L1 与最近 L2 **必带**（保底），长期 L3 按相关度打分排序、
+/// 受 `min_score` 过滤后用剩余预算填充。
+///
+/// 与旧 [`order_for_recall_for_query`] 的区别：不再让“层”压过相关性导致 L3 永远排在最后被预算截掉；
+/// 当查询词为空时退化为「近期优先 + 类型权重」。
+pub fn rank_for_recall(
+    entries: Vec<MemoryEntry>,
+    query: &str,
+    now_date: &str,
+    opts: &RecallOptions,
+) -> Vec<MemoryEntry> {
+    let tokens = query_tokens(query);
+    let now_day = day_number(now_date);
+    let mut pinned: Vec<MemoryEntry> = Vec::new();
+    let mut long_term: Vec<(i64, MemoryEntry)> = Vec::new();
+    for entry in entries {
+        match entry.scope {
+            MemoryScope::Session | MemoryScope::Daily => pinned.push(entry),
+            MemoryScope::LongTerm => {
+                let score = long_term_score(&entry, &tokens, now_day, opts);
+                if opts.min_score > 0 && score < opts.min_score {
+                    continue;
+                }
+                long_term.push((score, entry));
+            }
+        }
+    }
+    pinned.sort_by_key(|entry| match entry.scope {
+        MemoryScope::Session => 0u8,
+        _ => 1u8,
+    });
+    long_term.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+    pinned.extend(long_term.into_iter().map(|(_, entry)| entry));
+    pinned
 }
 
 fn query_tokens(query: &str) -> Vec<String> {
@@ -673,6 +815,22 @@ pub async fn apply_evaluation(
     let mut summary = MemoryExtraction::default();
     let source = SourceRef::extract(session_id, day, turn);
 
+    // 0.1.1：模型决定不记的内容落审计表。
+    for skip in &evaluation.skip {
+        let what = skip.what.trim();
+        if what.is_empty() {
+            continue;
+        }
+        if let Err(error) = store
+            .record_skip(session_id, None, what, skip.reason.trim())
+            .await
+        {
+            tracing::warn!(%error, "记忆 skip 落库失败");
+        } else {
+            summary.skipped += 1;
+        }
+    }
+
     for op in &evaluation.long_term {
         match op {
             LongTermOp::Add {
@@ -837,6 +995,70 @@ mod tests {
             "  ",
         );
         assert_eq!(plain[0].text, "b");
+    }
+
+    #[test]
+    fn ranked_recall_prefers_relevant_long_term_and_respects_min_score() {
+        let mut irrelevant = entry(
+            MemoryScope::LongTerm,
+            MemoryKind::Fact,
+            "数据库默认端口 5432",
+        );
+        irrelevant.id = "a".into();
+        irrelevant.updated_at = "2026-12-20T00:00:00.000Z".into();
+        let mut relevant = entry(
+            MemoryScope::LongTerm,
+            MemoryKind::Fact,
+            "部署脚本需要设置 DEPLOY_TOKEN",
+        );
+        relevant.id = "b".into();
+        relevant.updated_at = "2026-12-01T00:00:00.000Z".into();
+        let session_entry = entry(
+            MemoryScope::Session,
+            MemoryKind::SessionSummary,
+            "本次会话目标",
+        );
+
+        let ordered = rank_for_recall(
+            vec![irrelevant.clone(), relevant.clone(), session_entry],
+            "请检查 deploy token 怎么配置",
+            "2026-12-21",
+            &RecallOptions::default(),
+        );
+        assert_eq!(ordered[0].scope, MemoryScope::Session, "L1 保底在最前");
+        assert_eq!(ordered[1].id, "b", "相关 L3 应优先于无关 L3");
+
+        let filtered = rank_for_recall(
+            vec![irrelevant.clone(), relevant.clone()],
+            "deploy token",
+            "2026-12-21",
+            &RecallOptions {
+                half_life_days: 30,
+                min_score: 150,
+            },
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "b");
+
+        let plain = rank_for_recall(
+            vec![relevant.clone(), irrelevant.clone()],
+            "",
+            "2026-12-21",
+            &RecallOptions::default(),
+        );
+        assert_eq!(plain[0].id, "a", "无查询词时近期条目优先");
+
+        assert_eq!(
+            rank_for_recall(
+                vec![irrelevant, relevant],
+                "deploy token",
+                "2026-12-21",
+                &RecallOptions::default()
+            )
+            .len(),
+            2,
+            "min_score=0 不过滤"
+        );
     }
 
     #[test]

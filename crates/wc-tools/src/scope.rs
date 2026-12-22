@@ -1,13 +1,17 @@
 //! 作用域与路径解析（§5.3）：文件工具限制在 `workdir` + `allow_dirs` 内，
 //! 拒绝越界、绝对路径逃逸与符号链接逃逸。
 
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
+use crate::env::ToolEnv;
+
 /// 工具调用上下文。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ToolContext {
     /// 会话工作目录（文件工具的默认真实边界）。
     pub workdir: PathBuf,
@@ -17,6 +21,20 @@ pub struct ToolContext {
     pub timeout: Duration,
     /// 取消令牌（运行取消 / 超时）。
     pub cancel: CancellationToken,
+    /// 服务层注入的数据/治理能力（单测可注入内存实现）。
+    pub env: Option<Arc<dyn ToolEnv>>,
+}
+
+impl fmt::Debug for ToolContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolContext")
+            .field("workdir", &self.workdir)
+            .field("allow_dirs", &self.allow_dirs)
+            .field("timeout", &self.timeout)
+            .field("cancel", &self.cancel)
+            .field("has_env", &self.env.is_some())
+            .finish()
+    }
 }
 
 impl ToolContext {
@@ -27,6 +45,7 @@ impl ToolContext {
             allow_dirs: Vec::new(),
             timeout: Duration::from_secs(120),
             cancel: CancellationToken::new(),
+            env: None,
         }
     }
 
@@ -42,6 +61,16 @@ impl ToolContext {
 
     pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
         self.cancel = cancel;
+        self
+    }
+
+    pub fn with_env(mut self, env: Arc<dyn ToolEnv>) -> Self {
+        self.env = Some(env);
+        self
+    }
+
+    pub fn with_env_opt(mut self, env: Option<Arc<dyn ToolEnv>>) -> Self {
+        self.env = env;
         self
     }
 }

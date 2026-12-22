@@ -1,10 +1,17 @@
 /* 工作台：会话列表 + 对话流（流式增量）+ 工具卡片 + 数据通道抽屉。 */
 
 import { api } from "../api.js";
-import { renderMarkdown } from "../markdown.js";
 import { SessionStream } from "../sse.js";
 import { createChannelPanel } from "./channel.js";
-import { pickServerPath, el, formatDateTime, formatTime } from "./ui.js";
+import {
+  channelTopic,
+  describeProgress,
+  hydrateProgress,
+  pushProgress,
+} from "./chat_progress.js";
+import { createMessageView } from "./chat_messages.js";
+import { createSessionSidebar } from "./chat_sidebar.js";
+import { el, pickServerPath } from "./ui.js";
 
 export function mountChat(root, options) {
   const view = {
@@ -31,67 +38,6 @@ export function mountChat(root, options) {
   const workspace = document.createElement("div");
   workspace.className = "workspace";
 
-  // ---------------- 侧栏：会话列表 ----------------
-  const sidebar = document.createElement("aside");
-  sidebar.className = "sidebar";
-  const sidebarHead = document.createElement("div");
-  sidebarHead.className = "sidebar-head";
-  const newButton = document.createElement("button");
-  newButton.textContent = "＋ 新建会话";
-  newButton.className = "primary";
-  sidebarHead.append(newButton);
-  // 工作空间目录（= 项目目录）：新建会话时使用；用系统对话框选择，记住上次选择
-  let currentWorkdir = "";
-  try {
-    currentWorkdir = localStorage.getItem("wc.workdir") || "";
-  } catch {
-    // 忽略
-  }
-  const workdirRow = document.createElement("div");
-  workdirRow.className = "workspace-pick";
-  workdirRow.append(el("span", "hint", "工作空间目录（项目目录）"));
-  const workdirButton = el("button");
-  workdirButton.type = "button";
-  workdirButton.className = "workspace-button";
-  const clearWorkdir = el("button", null, "清除");
-  clearWorkdir.type = "button";
-  function renderWorkdir() {
-    workdirButton.textContent = currentWorkdir || "选择工作空间目录…";
-    workdirButton.title = currentWorkdir
-      ? `${currentWorkdir}（点击重新选择；新建会话生效）`
-      : "新建会话的工作空间目录（点击用系统对话框选择）";
-    clearWorkdir.hidden = !currentWorkdir;
-  }
-  workdirButton.addEventListener("click", async () => {
-    const picked = await pickServerPath({
-      kind: "dir",
-      title: "选择工作空间（项目）目录",
-    });
-    if (!picked) return;
-    currentWorkdir = picked;
-    try {
-      localStorage.setItem("wc.workdir", picked);
-    } catch {
-      // 忽略
-    }
-    renderWorkdir();
-  });
-  clearWorkdir.addEventListener("click", () => {
-    currentWorkdir = "";
-    try {
-      localStorage.removeItem("wc.workdir");
-    } catch {
-      // 忽略
-    }
-    renderWorkdir();
-  });
-  const workdirButtons = el("div", "composer-actions");
-  workdirButtons.append(workdirButton, clearWorkdir);
-  workdirRow.append(workdirButtons);
-  renderWorkdir();
-  const sessionList = document.createElement("ul");
-  sessionList.className = "sessions";
-  sidebar.append(sidebarHead, workdirRow, sessionList);
 
   // ---------------- 主区：对话 ----------------
   const chat = document.createElement("section");
@@ -175,77 +121,22 @@ export function mountChat(root, options) {
 
   const channelPanel = createChannelPanel();
 
+  // 侧栏（会话列表 + 工作空间目录）与消息流渲染器由独立模块负责
+  const sidebarUi = createSessionSidebar({
+    view,
+    titleEl: title,
+    refreshSessions,
+    onSessionChange: options.onSessionChange,
+    setHint,
+  });
+  const { renderMessages } = createMessageView({ view, messageList, setHint });
+  const renderSessions = sidebarUi.renderSessions;
+
   chat.append(chatHead, trustBanner, attachmentStrip, messageList, composer, channelPanel.element);
-  workspace.append(sidebar, chat);
+  workspace.append(sidebarUi.element, chat);
   root.append(workspace);
 
   // ---------------- 渲染 ----------------
-  function renderSessions() {
-    sessionList.textContent = "";
-    if (view.sessions.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "empty";
-      empty.textContent = "还没有会话";
-      sessionList.append(empty);
-      return;
-    }
-    for (const session of view.sessions) {
-      const item = document.createElement("li");
-      if (session.id === view.sessionId) {
-        item.classList.add("active");
-      }
-      const label = document.createElement("span");
-      label.className = "title";
-      label.textContent = session.title || session.id;
-      label.title = session.id;
-      item.append(label);
-      if (session.running) {
-        const badge = document.createElement("span");
-        badge.className = "badge running";
-        badge.textContent = "运行中";
-        item.append(badge);
-      }
-      const rename = document.createElement("button");
-      rename.textContent = "✎";
-      rename.title = "重命名会话";
-      rename.addEventListener("click", async (event) => {
-        event.stopPropagation();
-        const next = window.prompt("会话标题", session.title || "");
-        if (next === null || !next.trim()) {
-          return;
-        }
-        try {
-          await api.renameSession(session.id, next.trim());
-          await refreshSessions();
-          if (session.id === view.sessionId) {
-            title.textContent = next.trim();
-          }
-        } catch (error) {
-          setHint(error.message);
-        }
-      });
-      item.append(rename);
-      const remove = document.createElement("button");
-      remove.textContent = "×";
-      remove.title = "删除会话";
-      remove.addEventListener("click", async (event) => {
-        event.stopPropagation();
-        try {
-          await api.deleteSession(session.id);
-          if (session.id === view.sessionId) {
-            options.onSessionChange(null);
-          } else {
-            await refreshSessions();
-          }
-        } catch (error) {
-          setHint(error.message);
-        }
-      });
-      item.append(remove);
-      item.addEventListener("click", () => options.onSessionChange(session.id));
-      sessionList.append(item);
-    }
-  }
 
   function renderRunState() {
     runBadge.textContent = view.running ? "运行中" : "空闲";
@@ -276,322 +167,7 @@ export function mountChat(root, options) {
     }
   }
 
-  function channelTopic(message) {
-    const channel = message.channel ?? "";
-    const kind = message.kind ?? "";
-    if (!channel || !kind || kind.startsWith(`${channel}.`)) {
-      return kind;
-    }
-    return `${channel}.${kind}`;
-  }
 
-  function pushProgress(ts, level, text) {
-    if (!text) return;
-    view.progress.push({ ts: ts ?? Date.now(), level: level || "info", text });
-    if (view.progress.length > 60) {
-      view.progress.splice(0, view.progress.length - 60);
-    }
-  }
-
-  function describeProgress(topic, payload) {
-    const clip = (text, max = 220) => {
-      const clean = String(text ?? "").replace(/\s+/g, " ").trim();
-      return clean.length > max ? `${clean.slice(0, max)}…` : clean;
-    };
-    switch (topic) {
-      case "plan.revised": {
-        const nodes = Array.isArray(payload.nodes) ? payload.nodes.length : 0;
-        return {
-          level: "info",
-          text: `计划：${clip(payload.objective, 80)}（${nodes} 个节点${payload.reason ? `，${clip(payload.reason, 60)}` : ""}）`,
-        };
-      }
-      case "plan.task.status": {
-        const status = payload.status ?? "unknown";
-        const labels = {
-          pending: "待执行",
-          dispatched: "已下发",
-          in_progress: "执行中",
-          running: "执行中",
-          review: "待验收",
-          done: "已完成",
-          rejected: "已驳回",
-          failed: "失败",
-          skipped: "已跳过",
-        };
-        const verdict = payload.verdict?.reason ? ` — ${clip(payload.verdict.reason, 160)}` : "";
-        const reason = payload.reason ? `（${clip(payload.reason, 80)}）` : "";
-        return {
-          level: status === "failed" || status === "rejected" ? "bad" : status === "done" ? "ok" : "info",
-          text: `节点 ${payload.task_id ?? "?"} → ${labels[status] ?? status}${reason}${verdict}`,
-        };
-      }
-      case "execution.subagent.spawned": {
-        return {
-          level: "info",
-          text: `已派生子代理 ${payload.subagent_id ?? payload.id ?? "?"}${payload.task_id ? `（任务 ${payload.task_id}）` : ""}${payload.instruction ? `：${clip(payload.instruction, 90)}` : ""}`,
-        };
-      }
-      case "execution.subagent.status": {
-        return {
-          level: payload.status === "failed" || payload.status === "cancelled" ? "bad" : "info",
-          text: `子代理 ${payload.subagent_id ?? payload.id ?? "?"}：${payload.status ?? "状态更新"}`,
-        };
-      }
-      case "execution.subagent.finished": {
-        const summary = payload.result_summary ? ` — ${clip(payload.result_summary, 160)}` : "";
-        return {
-          level: payload.status === "done" || payload.status === "completed" ? "ok" : "bad",
-          text: `子代理 ${payload.subagent_id ?? payload.id ?? "?"} 结束：${payload.status ?? "?"}${summary}`,
-        };
-      }
-      case "eval.evaluation.result": {
-        const reason = payload.reason ? ` — ${clip(payload.reason, 220)}` : "";
-        return {
-          level: payload.passed ? "ok" : "bad",
-          text: `验收 ${payload.task_id ?? payload.criterion_id ?? "?"}：${payload.passed ? "通过" : "未通过"}${reason}`,
-        };
-      }
-      case "eval.feedback": {
-        return {
-          level: "warn",
-          text: `评估反馈：${clip(payload.text ?? "", 260)}`,
-        };
-      }
-      case "eval.goal.outcome": {
-        const outcome = payload.outcome ?? payload.status ?? "unknown";
-        const met = outcome === "met";
-        const failed = Array.isArray(payload.failed_nodes) && payload.failed_nodes.length > 0
-          ? `（失败节点：${payload.failed_nodes.join("、")}）`
-          : "";
-        return {
-          level: met ? "ok" : "bad",
-          text: `目标结果：${met ? "达成" : "未达成"}${failed}`,
-        };
-      }
-      case "system.done": {
-        const outcome = payload.outcome ?? payload.status ?? "completed";
-        if (outcome === "completed" && !payload.error) {
-          return { level: "ok", text: "运行完成" };
-        }
-        return {
-          level: "bad",
-          text: `运行未成功（${outcome}）${payload.error ? `：${clip(payload.error, 300)}` : ""}`,
-        };
-      }
-      case "system.notice": {
-        const level = payload.level === "error" ? "bad" : payload.level === "warn" ? "warn" : "info";
-        if (level === "info" && ["prompt.resources", "memory.extracted"].includes(payload.code)) {
-          return null;
-        }
-        return { level, text: clip(payload.text ?? payload.code ?? "notice", 260) };
-      }
-      case "execution.error": {
-        return {
-          level: "bad",
-          text: `执行错误：${clip(payload.message ?? payload.error ?? payload.code ?? "", 260)}`,
-        };
-      }
-      default:
-        return null;
-    }
-  }
-
-  function hydrateProgress(messages) {
-    view.progress = [];
-    view.runFeedback = null;
-    const sorted = [...messages].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
-    const runIds = [];
-    for (const message of sorted) {
-      if (message.run_id && !runIds.includes(message.run_id)) {
-        runIds.push(message.run_id);
-      }
-    }
-    const latestRun = runIds[runIds.length - 1] ?? null;
-    for (const message of sorted) {
-      if (latestRun && message.run_id && message.run_id !== latestRun) {
-        continue;
-      }
-      const topic = channelTopic(message);
-      const payload = message.payload ?? {};
-      const info = describeProgress(topic, payload);
-      if (info) {
-        pushProgress(message.ts, info.level, info.text);
-      }
-      if (topic === "system.done") {
-        const outcome = payload.outcome ?? payload.status ?? "completed";
-        if ((payload.error || outcome !== "completed") && !payload.subagent_id) {
-          view.runFeedback = {
-            outcome,
-            error: payload.error || "",
-            at: message.ts,
-          };
-        }
-      }
-    }
-  }
-
-  function progressPanel() {
-    const box = document.createElement("div");
-    box.className = "progress-panel";
-    const title = document.createElement("div");
-    title.className = "progress-title";
-    title.textContent = "执行进度 / 反馈";
-    box.append(title);
-    for (const item of view.progress.slice(-30)) {
-      const row = document.createElement("div");
-      row.className = `progress-row ${item.level}`;
-      const time = document.createElement("span");
-      time.className = "progress-time";
-      time.textContent = formatTime(item.ts);
-      const body = document.createElement("span");
-      body.textContent = item.text;
-      row.append(time, body);
-      box.append(row);
-    }
-    if (view.runFeedback) {
-      const card = document.createElement("div");
-      card.className = "progress-feedback bad";
-      card.textContent = `运行未成功（${view.runFeedback.outcome}）：${view.runFeedback.error || "没有错误详情，请查看通道页或日志"}`;
-      box.append(card);
-    }
-    return box;
-  }
-
-  function renderMessages() {
-    messageList.textContent = "";
-    const fragment = document.createDocumentFragment();
-    // 长会话渲染上限（M6 打磨）：只渲染最近 400 条消息，避免卡顿。
-    const MAX_RENDERED = 400;
-    const truncatedCount = Math.max(0, view.messages.length - MAX_RENDERED);
-    const shownMessages = truncatedCount > 0 ? view.messages.slice(-MAX_RENDERED) : view.messages;
-    if (truncatedCount > 0) {
-      const note = document.createElement("div");
-      note.className = "hint";
-      note.textContent = `仅渲染最近 ${MAX_RENDERED} 条消息（更早的 ${truncatedCount} 条已省略，可在通道页查看）`;
-      fragment.append(note);
-    }
-
-    for (const message of shownMessages) {
-      const role = message.role;
-      if (role === "tool") {
-        continue; // 工具结果在工具卡片里展示
-      }
-      const text = message.content?.text ?? "";
-      if (role === "assistant" && text.trim() === "" && (message.content?.tool_calls?.length ?? 0) > 0) {
-        continue; // 纯工具调用的助手消息不单独气泡
-      }
-      const bubble = document.createElement("div");
-      bubble.className = `msg ${role}`;
-      const meta = document.createElement("span");
-      meta.className = "meta";
-      const at = message.created_at ?? message.ts;
-      meta.textContent = `${role === "user" ? "你" : message.model || "assistant"}${at ? ` · ${formatTime(at)}` : ""}`;
-      if (at) meta.title = formatDateTime(at);
-      bubble.append(meta);
-      if (role === "user") {
-        bubble.append(document.createTextNode(text));
-      } else {
-        bubble.append(renderMarkdown(text));
-      }
-      fragment.append(bubble);
-    }
-
-    if (view.streaming.thinking) {
-      const thinking = document.createElement("div");
-      thinking.className = "msg thinking";
-      thinking.textContent = view.streaming.thinking;
-      fragment.append(thinking);
-    }
-    if (view.streaming.text) {
-      const bubble = document.createElement("div");
-      bubble.className = "msg assistant streaming";
-      bubble.append(renderMarkdown(view.streaming.text));
-      fragment.append(bubble);
-    }
-
-    for (const call of view.toolCalls) {
-      fragment.append(toolCard(call));
-    }
-
-    if (view.progress.length > 0 || view.runFeedback) {
-      fragment.append(progressPanel());
-    }
-
-    for (const approval of view.approvals) {
-      fragment.append(approvalCard(approval));
-    }
-
-    for (const question of view.questions) {
-      fragment.append(questionCard(question));
-    }
-
-    if (view.messages.length === 0 && !view.streaming.text && view.progress.length === 0 && !view.runFeedback) {
-      const empty = document.createElement("div");
-      empty.className = "empty";
-      empty.textContent = view.sessionId ? "还没有消息，发一条开始吧" : "先在左侧新建或选择一个会话";
-      fragment.append(empty);
-    }
-
-    messageList.append(fragment);
-    messageList.scrollTop = messageList.scrollHeight;
-  }
-
-  function approvalCard(approval) {
-    const card = document.createElement("div");
-    card.className = "approval-card";
-    const head = document.createElement("div");
-    head.className = "tool-head";
-    const name = document.createElement("strong");
-    name.textContent = `需要审批：${approval.tool_name}`;
-    const risk = document.createElement("span");
-    risk.className = "badge";
-    risk.textContent = approval.risk || "unknown";
-    const rule = document.createElement("span");
-    rule.className = "tag";
-    rule.textContent = approval.rule_hit ? `规则 ${approval.rule_hit}` : "风险上限";
-    head.append(name, risk, rule);
-
-    // 完整参数（不是摘要）：审批人必须看到将执行的全部内容
-    const args = document.createElement("pre");
-    args.textContent = JSON.stringify(approval.args ?? {}, null, 2);
-
-    const hash = document.createElement("div");
-    hash.className = "hint";
-    hash.textContent = `args_hash ${approval.args_hash} · 作用域 ${approval.scope_key}`;
-
-    const row = document.createElement("div");
-    row.className = "composer-actions";
-    const buttons = [
-      ["allow_once", "仅本次允许", "primary"],
-      ["allow_session", "本会话同类允许"],
-      ["deny", "拒绝"],
-    ];
-    for (const [decision, label, className] of buttons) {
-      const button = document.createElement("button");
-      button.textContent = label;
-      if (className) {
-        button.className = className;
-      }
-      button.addEventListener("click", async () => {
-        button.disabled = true;
-        try {
-          // 回显挂起时的 args_hash：服务端发现参数变过会直接拒（409）
-          await api.decideApproval(approval.approval_id, decision, approval.args_hash);
-          view.approvals = view.approvals.filter((item) => item.approval_id !== approval.approval_id);
-          setHint(`已审批：${decision}`);
-          renderMessages();
-        } catch (error) {
-          setHint(error.message);
-          button.disabled = false;
-        }
-      });
-      row.append(button);
-    }
-
-    card.append(head, args, hash, row);
-    return card;
-  }
 
   function renderBudget() {
     if (!view.sessionId) {
@@ -607,99 +183,6 @@ export function mountChat(root, options) {
         : `tokens ${spent.toLocaleString()}`;
   }
 
-  function questionCard(question) {
-    const card = document.createElement("div");
-    card.className = "approval-card question-card";
-    const head = document.createElement("div");
-    head.className = "tool-head";
-    const label = document.createElement("strong");
-    label.textContent = "助手需要你的回答";
-    const tag = document.createElement("span");
-    tag.className = "tag";
-    tag.textContent = question.question_id;
-    head.append(label, tag);
-
-    const prompt = question.prompt ?? {};
-    const text = document.createElement("div");
-    text.textContent = prompt.question ?? JSON.stringify(prompt);
-    card.append(head, text);
-
-    const row = document.createElement("div");
-    row.className = "composer-actions";
-    const options = Array.isArray(prompt.options) ? prompt.options : [];
-    for (const option of options) {
-      const button = document.createElement("button");
-      button.textContent = option;
-      button.className = "primary";
-      button.addEventListener("click", () => answerQuestion(question, option));
-      row.append(button);
-    }
-    card.append(row);
-
-    const freeForm = document.createElement("div");
-    freeForm.className = "composer-actions";
-    const input = document.createElement("input");
-    input.type = "text";
-    input.placeholder = options.length > 0 ? "或输入你自己的回答" : "输入回答";
-    const submit = document.createElement("button");
-    submit.textContent = "回答";
-    submit.addEventListener("click", () => {
-      if (input.value.trim()) {
-        answerQuestion(question, input.value.trim());
-      }
-    });
-    input.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && input.value.trim()) {
-        answerQuestion(question, input.value.trim());
-      }
-    });
-    freeForm.append(input, submit);
-    card.append(freeForm);
-    return card;
-  }
-
-  async function answerQuestion(question, answer) {
-    try {
-      await api.answerQuestion(question.question_id, answer);
-      view.questions = view.questions.filter(
-        (item) => item.question_id !== question.question_id,
-      );
-      setHint("已回答");
-      renderMessages();
-    } catch (error) {
-      setHint(error.message);
-    }
-  }
-
-  function toolCard(call) {
-    const card = document.createElement("div");
-    card.className = "tool-card";
-    const head = document.createElement("div");
-    head.className = "tool-head";
-    const name = document.createElement("strong");
-    name.textContent = call.name;
-    const status = document.createElement("span");
-    status.className = `badge ${call.status}`;
-    status.textContent = call.status;
-    const risk = document.createElement("span");
-    risk.className = "badge";
-    risk.textContent = call.risk || "unknown";
-    const duration = document.createElement("span");
-    duration.className = "tag";
-    duration.textContent = call.duration_ms != null ? `${call.duration_ms} ms` : "";
-    const timeSpan = document.createElement("span");
-    timeSpan.className = "time";
-    timeSpan.textContent = call.at ? formatTime(call.at) : "";
-    if (call.at) timeSpan.title = formatDateTime(call.at);
-    head.append(name, status, risk, duration, timeSpan);
-    card.append(head);
-    if (call.summary) {
-      const pre = document.createElement("pre");
-      pre.textContent = call.summary;
-      card.append(pre);
-    }
-    return card;
-  }
 
   function renderTrustBanner(session) {
     trustBanner.textContent = "";
@@ -818,7 +301,7 @@ export function mountChat(root, options) {
       await refreshMessages();
       const channel = await api.channel(sessionId, { limit: 300 });
       channelPanel.setAll(channel.messages ?? []);
-      hydrateProgress(channel.messages ?? []);
+      hydrateProgress(view, channel.messages ?? []);
       const pending = await api.approvals(sessionId);
       view.approvals = pending.approvals ?? [];
       const pendingQuestions = await api.questions(sessionId);
@@ -889,7 +372,7 @@ export function mountChat(root, options) {
     }
     const progress = describeProgress(topic, payload);
     if (progress) {
-      pushProgress(message.ts, progress.level, progress.text);
+      pushProgress(view, message.ts, progress.level, progress.text);
     }
     switch (topic) {
       case "execution.tool.call": {
@@ -1003,17 +486,6 @@ export function mountChat(root, options) {
   }
 
   // ---------------- 交互 ----------------
-  newButton.addEventListener("click", async () => {
-    try {
-      const cwd = currentWorkdir || undefined;
-      const payload = await api.createSession(cwd ? { cwd } : {});
-      await refreshSessions();
-      options.onSessionChange(payload.session.id);
-    } catch (error) {
-      setHint(error.message);
-    }
-  });
-
   cwdButton.addEventListener("click", async () => {
     if (!view.sessionId) {
       setHint("先选择或新建一个会话");

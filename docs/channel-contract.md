@@ -24,10 +24,10 @@
 
 | kind | 关键 payload 字段 |
 | --- | --- |
-| `task.created` | `task_id`（节点 key）、`title`、`kind`（work/check/…） |
-| `task.status` | `task_id`、`status`、`attempts` |
-| `instruction.issued` | `task_id`、`text`（给 executor 的指令） |
-| `revised` | `plan_id`、`revision`、`reason` |
+| `task.created` | `task_id`（节点 key）、`title`、`kind`（work/check/…）、`depends_on`、`acceptance`、`intent?`（攻击意图：hypothesis/vuln_class/verify_method/evidence_required/severity）、`asset_ids`（锚定资产 id 列表） |
+| `task.status` | `task_id`、`status`（pending/running/done/failed/skipped/superseded）、`attempts`、`reason?`（如 `evaluation_failed` / `replanned` / `replanned_modify`） |
+| `instruction.issued` | `task_id`、`text`（给 executor 的指令，含攻击意图与锚定资产） |
+| `revised` | `plan_id`、`revision`、`reason?`、`gaps?`（重规划时的 gaps）、`changes?`（`{added,dropped,modified}`）、`scope_snapshot?`（规划时冻结的授权范围快照） |
 
 ## execution（执行）
 
@@ -53,7 +53,7 @@
 | --- | --- |
 | `evaluation.result` | `node_key`（或 acceptance id）、`verdict`（passed/failed/unverified）、`source`（deterministic/judge/manual）、`evidence_refs`、`reason` |
 | `feedback` | `target`（plan/…）、`text`（给执行者的反馈） |
-| `goal.outcome` | `status`、`summary` |
+| `goal.outcome` | `outcome`（met/unmet）、`source`（deterministic/judge）、`reason`、`gaps`（未达成方向）、`evidence_refs`、`failed_nodes`、`criteria_checked`、`loops`（已执行的重规划轮数） |
 
 ## context（压缩）
 

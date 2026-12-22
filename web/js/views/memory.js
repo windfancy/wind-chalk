@@ -17,7 +17,7 @@ const STATUSES = [
 ];
 
 export function mountMemory(root) {
-  const view = { entries: [], scope: "", status: "", query: "", graph: null, hint: "" };
+  const view = { entries: [], scope: "", status: "", query: "", graph: null, recalls: [], selected: new Set(), hint: "" };
 
   root.textContent = "";
   const container = document.createElement("div");
@@ -56,6 +56,33 @@ export function mountMemory(root) {
   const reloadButton = document.createElement("button");
   reloadButton.textContent = "刷新";
   filterRow.append(scopeSelect, statusSelect, searchInput, reloadButton);
+
+  // 批量操作（候选审阅）：勾选条目后一次接受/拒绝/删除。
+  const bulkRow = document.createElement("div");
+  bulkRow.className = "form-actions";
+  const selectedInfo = document.createElement("span");
+  selectedInfo.className = "hint";
+  selectedInfo.textContent = "已选 0 条";
+  const bulkAccept = document.createElement("button");
+  bulkAccept.type = "button";
+  bulkAccept.textContent = "批量接受";
+  bulkAccept.addEventListener("click", () => runBulk("accept"));
+  const bulkReject = document.createElement("button");
+  bulkReject.type = "button";
+  bulkReject.textContent = "批量拒绝";
+  bulkReject.addEventListener("click", () => runBulk("reject"));
+  const bulkDelete = document.createElement("button");
+  bulkDelete.type = "button";
+  bulkDelete.className = "danger";
+  bulkDelete.textContent = "批量删除";
+  bulkDelete.addEventListener("click", () => {
+    if (view.selected.size > 0 && !window.confirm(`确认删除已勾选的 ${view.selected.size} 条记忆？`)) {
+      return;
+    }
+    runBulk("delete");
+  });
+  bulkRow.append(selectedInfo, bulkAccept, bulkReject, bulkDelete);
+  filterRow.append(bulkRow);
 
   const rememberForm = document.createElement("form");
   rememberForm.className = "form-grid";
@@ -137,6 +164,79 @@ export function mountMemory(root) {
   graphCard.append(graphTitle, graphBox);
   container.append(graphCard);
 
+  // ---------------- 最近召回记录 ----------------
+  const recallCard = document.createElement("section");
+  recallCard.className = "card";
+  const recallTitle = document.createElement("h3");
+  recallTitle.textContent = "最近召回（注入系统提示的记忆）";
+  const recallHint = document.createElement("p");
+  recallHint.className = "hint";
+  recallHint.textContent =
+    "每次运行按相关度/时间衰减从长期记忆里挑出注入块：记录候选数、注入条数与消耗 tokens（新的在前）。";
+  const recallBox = document.createElement("div");
+  recallBox.className = "rule-list";
+  recallCard.append(recallTitle, recallHint, recallBox);
+  container.append(recallCard);
+
+  function updateBulkInfo() {
+    selectedInfo.textContent = `已选 ${view.selected.size} 条`;
+  }
+
+  async function runBulk(action) {
+    const ids = [...view.selected];
+    if (ids.length === 0) {
+      setHint("请先勾选要处理的记忆");
+      return;
+    }
+    try {
+      const payload = await api.bulkMemory(ids, action);
+      setHint(`批量 ${action}：成功 ${payload.applied ?? 0} 条，失败 ${payload.failed ?? 0} 条`);
+      view.selected.clear();
+      updateBulkInfo();
+      await reload();
+    } catch (error) {
+      setHint(error.message);
+    }
+  }
+
+  function renderRecalls() {
+    recallBox.textContent = "";
+    if (view.recalls.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "hint";
+      empty.textContent = "还没有召回记录（发送消息触发运行后会出现）";
+      recallBox.append(empty);
+      return;
+    }
+    for (const item of view.recalls) {
+      const row = document.createElement("div");
+      row.className = "rule-row";
+      const time = document.createElement("span");
+      time.className = "time";
+      time.textContent = String(item.created_at ?? "").replace("T", " ").slice(0, 19);
+      const detail = document.createElement("div");
+      detail.className = "rule-detail";
+      const ids = (item.injected_ids ?? []).join(", ") || "（未注入任何记忆）";
+      detail.textContent = `查询「${item.query ?? ""}」 · 候选 ${item.candidates_count ?? 0} · 注入 ${item.injected_count ?? 0} 条 · ${item.block_tokens ?? 0} tokens · ${ids}`;
+      row.append(time, detail);
+      recallBox.append(row);
+    }
+  }
+
+  async function loadRecalls() {
+    try {
+      const payload = await api.memoryRecalls({ limit: 30 });
+      view.recalls = payload.recalls ?? [];
+      renderRecalls();
+    } catch (error) {
+      recallBox.textContent = "";
+      const line = document.createElement("div");
+      line.className = "hint";
+      line.textContent = `召回记录读取失败：${error.message}`;
+      recallBox.append(line);
+    }
+  }
+
   function setHint(text) {
     hint.textContent = text || "";
   }
@@ -155,6 +255,19 @@ export function mountMemory(root) {
       card.className = "tool-card";
       const head = document.createElement("div");
       head.className = "tool-head";
+      const pick = document.createElement("input");
+      pick.type = "checkbox";
+      pick.title = "勾选以批量处理";
+      pick.checked = view.selected.has(entry.id);
+      pick.addEventListener("change", () => {
+        if (pick.checked) {
+          view.selected.add(entry.id);
+        } else {
+          view.selected.delete(entry.id);
+        }
+        updateBulkInfo();
+      });
+      head.append(pick);
       const scope = document.createElement("span");
       scope.className = "badge";
       scope.textContent = `${entry.scope} · ${entry.kind}`;
@@ -195,12 +308,53 @@ export function mountMemory(root) {
       }
       const edit = document.createElement("button");
       edit.textContent = "编辑";
-      edit.addEventListener("click", async () => {
-        const next = window.prompt("新的正文", entry.text);
-        if (next === null || next.trim() === "") {
+      edit.addEventListener("click", () => {
+        if (card.querySelector(".memory-edit-form")) {
           return;
         }
-        await act(() => api.editMemory(entry.id, { text: next.trim() }));
+        const form = document.createElement("div");
+        form.className = "memory-edit-form form-grid";
+        const textLabel = document.createElement("label");
+        textLabel.className = "field";
+        const textCaption = document.createElement("span");
+        textCaption.textContent = "正文";
+        const textArea = document.createElement("textarea");
+        textArea.rows = 3;
+        textArea.value = entry.text;
+        textLabel.append(textCaption, textArea);
+        const kindLabel = document.createElement("label");
+        kindLabel.className = "field";
+        const kindCaption = document.createElement("span");
+        kindCaption.textContent = "类型";
+        const kindSelect = document.createElement("select");
+        for (const kind of ["fact", "convention", "habit", "experience", "entity", "relation"]) {
+          const option = document.createElement("option");
+          option.value = kind;
+          option.textContent = kind;
+          option.selected = entry.kind === kind;
+          kindSelect.append(option);
+        }
+        kindLabel.append(kindCaption, kindSelect);
+        const row = document.createElement("div");
+        row.className = "form-actions";
+        const save = document.createElement("button");
+        save.className = "primary";
+        save.textContent = "保存";
+        save.addEventListener("click", async () => {
+          const next = textArea.value.trim();
+          if (!next) {
+            setHint("正文不能为空");
+            return;
+          }
+          await act(() => api.editMemory(entry.id, { text: next, kind: kindSelect.value }));
+        });
+        const cancel = document.createElement("button");
+        cancel.textContent = "取消";
+        cancel.addEventListener("click", () => form.remove());
+        row.append(save, cancel);
+        form.append(textLabel, kindLabel, row);
+        card.append(form);
+        textArea.focus();
       });
       actions.append(edit);
 
@@ -279,10 +433,18 @@ export function mountMemory(root) {
       }
       const payload = await api.memory(params);
       view.entries = payload.entries ?? [];
+      const alive = new Set(view.entries.map((entry) => entry.id));
+      for (const id of [...view.selected]) {
+        if (!alive.has(id)) {
+          view.selected.delete(id);
+        }
+      }
+      updateBulkInfo();
       renderList();
       const graph = await api.memoryGraph();
       view.graph = graph;
       renderGraph();
+      await loadRecalls();
     } catch (error) {
       setHint(error.message);
     }

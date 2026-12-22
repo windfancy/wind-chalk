@@ -47,12 +47,23 @@
 | `context.fold_tool_result_min_chars` | int | 400 | 旧工具输出超过多少字符才折叠（0–100000） |
 | `prompts.recall_max_chars` | int | 6000 | skills / prompt-templates 注入 system prompt 的总字符预算（500–100000） |
 | `planning.max_nodes` | int | 8 | planner 单次计划的最大节点数（2–20；越小越省上下文） |
+| `planning.max_loops` | int | 3 | 目标未达成时最多增量重规划几轮（0–10；0 = 不重规划，保持单次计划行为） |
+| `planning.goal_eval_enabled` | bool | true | 计划节点跑完后是否调用 judge 做 goal 级评估（关闭则只按节点状态确定性判定；`max_loops=0` 时固定按旧行为确定性判定） |
 | `memory.rejected_ttl_days` | int | 30 | 拒绝过的记忆候选在多少天内不得被重新抽取为候选（0–365；0 = 不记住拒绝） |
+| `memory.recall_half_life_days` | int | 30 | 召回打分的时间衰减半衰期（天，1–365）：`memory.recall_half_life_days` 天前的记忆权重减半；越大越看重旧记忆 |
+| `memory.recall_min_score` | int | 0 | 召回最低分（0–1000；0 = 不过滤）：打分低于此值的长期记忆不注入系统提示 |
+| `memory.candidate_ttl_days` | int | 30 | 长期记忆候选超过多少天未审阅自动归档为 `rejected`（0 = 关闭；数据保留，`source_json.expired_reason=candidate_ttl`）；`wind-chalk gc` 与记忆列表会触发 |
 | `tools.turbo` | bool | false | Turbo 模式：风险上限/审批规则触发的审批自动放行（`decided_by=turbo`；硬拒规则、强制审批策略与目标范围仍生效） |
-| `tools.target_scope` | str(JSON) | `[]` | 目标范围限制：JSON 字符串数组，支持域名、`*.example.com`、IPv4 CIDR；空 = 不限制；只对能识别 URL/host 的参数生效 |
+| `tools.target_scope` | str(JSON) | `[]` | 目标范围限制：JSON 字符串数组，支持域名、`*.example.com`、IPv4 CIDR、URL（`https://example.com:8443/api`）、`host:port`、`host/path`、方法前缀（`GET,POST:`）；空 = 不限制；只对能识别 URL/host 的参数生效 |
 | `tools.target_scope_mode` | enum | `approval` | 命中范围外目标时：`approval` 挂起等人工审批（`rule_hit=target_scope:<host>`），`deny` 直接拒绝 |
 | `executor.local_min_context_window` | int | 32000 | 本地 executor 有效工作窗口下限（小于它拒保存） |
 | `judge.send_evidence_body` | bool | true | judge 是否附带证据正文（截断后进 judge prompt；关闭则只给证据 id） |
+| `tools.rate_limit_per_minute` | int | 0 | 工具调用统一速率上限（次/分钟，0–60000；0 = 不限；令牌桶异步等待） |
+| `tools.network_timeout_seconds` | int | 15 | 内置网络工具单次请求超时（秒，1–120） |
+| `tools.max_response_bytes` | int | 1048576 | 内置 HTTP 工具单次响应体字节上限（1024–8388608） |
+| `tools.evidence_max_chars` | int | 20000 | `evidence_get` 默认返回的最大字符数（可用 `limit` 分段读取） |
+| `tools.network_proxy` | str | `""` | 内置网络工具出站代理（`http://host:port`；空 = 直连） |
+| `tools.osint_sources` | str(JSON) | 见默认 | 被动情报数据源模板：`{"ct":"...{domain}...","rdap":"...{kind}/{target}...","dns_resolver":"1.1.1.1:53"}`，可在设置页修改 |
 
 ### 工具与安全
 
@@ -224,20 +235,49 @@ MCP 协议为 JSON-RPC 2.0（`initialize` → `notifications/initialized` → `t
 写入前统一做密钥脱敏（`wc_core::redact::scrub_secrets`）与长度截断（`llm.records.max_chars`），
 表内最多保留 `llm.records.max_rows` 条（自动删最旧）。可在「模型记录」页查看详情、按会话/运行/角色过滤与清空。
 
-## Finding 验证 / 重测与 POE
+## Finding 验证 / 重测与 POE（0.2.0 收口）
 
-关键情报（`board_findings`）增加验证字段：`verification_status`（`unverified` / `needs_retest` / `verified` /
-`false_positive`）、`poe_level`（`poc` / `exploit` / `confirmed`）、`verification_note`、`evidence_ids`、
-`verified_by/verified_at`、`retest_count/retest_task_id/last_retested_at`，并新增验证历史表 `finding_verifications`。
-规则：标记 `verified` 需在本次请求中提供 `note` 或 `evidence_ids`；标记 `false_positive` 需填写原因（`note`）；
-`POST /api/findings/{id}/retest` 会创建一条白板重测任务并把 finding 置为 `needs_retest`（累计次数）。
-看板 finding 卡片可直接审核/设置 POE/发起重测/查看历史。
+共享数据条目（`board_findings`，界面称「数据共享（只读看板）」）的审核字段独立存放于 `finding_reviews`
+（迁移 `0009_finding_reviews`），验证/重测历史存于 `finding_verifications`：
+
+- 字段：`verification_status`（`unverified` / `needs_retest` / `verified` / `false_positive`）、
+  `poe_level`（`poc` / `exploit` / `confirmed`）、`verification_note`、`evidence_ids`、`verified_by/verified_at`、
+  `retest_count/retest_task_id/last_retested_at`。
+- 状态迁移集中在 `wc-server/src/api/review.rs::plan_verification`（纯函数，带单元测试）：
+  标记 `verified` 需在**本次请求**里提供 `note` 或 `evidence_ids`；标记 `false_positive` 需填写原因（`note`）；
+  `needs_retest` / `unverified`（reopen）会清空 `verified_by/verified_at`；证据 id 自动 trim / 去重 / 单条 ≤200 字符 / 最多 50 个。
+- `POST /api/findings/{id}/retest` 创建一条任务白板重测任务并把条目置为 `needs_retest`（累计次数）。
+- 界面分工：**任务白板**（`#/tasks`）的任务列与「数据共享（只读看板）」只负责展示与写入共享数据；
+  审核 / POE / 重测 / 历史在独立的**审批工作台**（`#/review`）。
+- 导出归档（`POST /api/sessions/{id}/export`）新增 `reviews.json`：每条 = `board_findings` 字段 + 最新
+  `finding_reviews` 字段（`manifest.json` 的 `counts.findings` / `counts.finding_reviews` 同步记录）。
+
+## 配置导出 / 导入 / 预设 / 配置体检（0.2.0）
+
+- **导出**（`GET /api/settings/export`）：只导 SQLite 里已修改的设置覆盖项（`{version, exported_at, settings}`），
+  不含模型 profile、密钥、角色绑定。
+- **导入**（`POST /api/settings/import`）：`{settings, mode: "merge"|"replace"}`；先全量校验（类型/范围/规则 JSON 严格校验），
+  任一键非法则 400 且零改动；`replace` 会先清空全部设置覆盖再写入文件里的键。
+- **恢复默认**（`POST /api/settings/reset`）：`{keys?: [..]}`，空/不传 = 全部覆盖项删除回默认；未知键 400。
+- **预设**（`GET /api/settings/presets`、`POST /api/settings/presets/{id}/apply {dry_run?}`）：
+  内置 `default` 与 `strict_security`；只改白名单键（见下），**不碰** `tools.approval_rules` / `tools.deny_rules` /
+  `tools.target_scope` 本身 / 模型与角色绑定。`dry_run=true` 只返回 `changes[{key, from, to}]` 不写入。
+  白名单：`tools.allow_risk`、`tools.turbo`、`tools.target_scope_mode`、`tools.approval_timeout_seconds`、
+  `loop.repeat_threshold`、`loop.on_repeat`、`escalation.enabled`、`escalation.target`、`planning.enabled`、
+  `planning.max_loops`、`planning.goal_eval_enabled`、`memory.candidate_ttl_days`、`memory.recall_min_score`、
+  `context.compaction.percent`。
+- **配置体检**（`config_check::config_issues`）：检查审批/硬拒规则与 `tools.policies` / `tools.disabled` /
+  `tools.target_scope` 是否损坏、`context.compaction.percent > hard_trim_percent`、角色绑定/降级链引用不存在或已停用
+  profile、未绑定 `judge`、无可用 profile。结果同时出现在 `GET /api/health` 的 `config_issues`、诊断页与
+  `wind-chalk doctor` 的 `config_issues` 检查项。
 
 ## 目标范围 / Turbo / 审批 decided_by
 
-- `tools.target_scope`：JSON 数组，支持精确 host、`*.example.com`、IPv4 CIDR。Gate 在硬拒规则之后、会话授权与风险档之前
-  检查能识别出的目标（参数里的 `url`/`host` 等字段，及 shell/自定义工具参数里的 `http(s)://` URL；文件/提示类工具不扫正文）；
-  范围外目标：`approval` 模式挂起等人工审批（`rule_hit=target_scope:<hosts>`），`deny` 模式直接拒绝。
+- `tools.target_scope`：JSON 数组，支持精确 host、`*.example.com`、IPv4 CIDR（可带 `:port`），以及 URL / `host:port` / `host/path` /
+  `GET,POST:` 方法前缀（如 `https://example.com:8443/api/*`、`GET,POST:internal.test/admin`、`10.0.0.0/8:8080`）。
+  Gate 在硬拒规则之后、会话授权与风险档之前检查能识别出的目标（参数里的 `url`/`host`/`method`/`port` 等字段，
+  及 shell/自定义工具参数里的 `http(s)://` URL；文件/提示类工具不扫正文）；
+  范围外目标：`approval` 模式挂起等人工审批（`rule_hit=target_scope:<hosts 或受约束端点>`），`deny` 模式直接拒绝。
 - 会话级覆盖：`/api/sessions/{id}/scope` 可覆盖全局范围（`GET`/`PUT`/`DELETE`）；无覆盖时继承全局设置。
 - `tools.turbo`：自动放行风险上限/审批规则触发的审批（`approval.resolved` 与审计记为 `decided_by=turbo`），
   但硬拒规则、`target_scope` 与逐工具强制审批策略（`require`）仍生效。
@@ -251,7 +291,23 @@ MCP 协议为 JSON-RPC 2.0（`initialize` → `notifications/initialized` → `t
 - **技能注入预算**：`prompts.recall_max_chars` 控制技能/模板注入总字符数：先列技能目录（名称+短描述），再在剩余预算内填充正文。
 - **工具清单瘦身**：system prompt 只列工具名；CLI/HTTP/脚本/自定义工具清单不再重复描述与参数 schema（以工具定义为准），
   只保留路径/参数模板/用法。
-- **记忆**：拒绝过的候选在 `memory.rejected_ttl_days` 天内不会被重新抽取为候选；召回按当前用户请求的关键词相关度
-  在同层内优先排序（先保本会话 → 日 → 长期）。记忆抽取输出上限 1024 tokens（与 judge 评审一致）。
+- **记忆**：拒绝过的候选在 `memory.rejected_ttl_days` 天内不会被重新抽取为候选；召回打分（`rank_for_recall`，
+  纯 Rust 内存打分，不引 FTS5/embedding）= 正文关键词命中 ×100 + 实体/别名命中 ×200 + 时间衰减（按
+  `memory.recall_half_life_days` 半衰期算 0–99）+ kind 权重 0–6；`memory.recall_min_score` 过滤低分项；L1/L2
+  仍保底靠前。每次注入写一条 `memory_recalls` 记录（候选数 / 注入条数 / 消耗 tokens，可在记忆页「最近召回」查看）。
+  超过 `memory.candidate_ttl_days` 的长期候选自动归档（`rejected`，`source_json.expired_reason=candidate_ttl`）。
+  记忆抽取输出上限 1024 tokens（与 judge 评审一致）。
 - **规划**：`planning.max_nodes` 控制最大节点数；planner 额外获得「记忆摘要 + 最近 4 条对话（截短 400 字/条）」背景，
   续聊/长会话不丢前置上下文也不塞整段历史；要求最终有 check 节点、避免重复已完成工作，输出上限降到 2048 tokens。
+  **攻击意图与资产锚定（0.3.1）**：规划前服务端提供 `plan_context`（当前授权范围 + 按 `TargetScope` 过滤后的资产与事实 +
+  未覆盖资产 + 既有发现 + 覆盖度）；planner 为安全测试节点输出 `intent`（hypothesis / vuln_class / verify_method /
+  evidence_required / severity）与 `asset_ids`。`asset_ids` 只能引用资产清单里的 id，编造或范围外 id 会校验失败并触发修复重写；
+  计划落库时同时保存节点 `intent_json` / `asset_ids_json` 与计划级 `scope_snapshot_json`。节点指令与计划面板展示攻击意图与
+  锚定资产，执行器 system prompt 附带 `[资产清单]` 图例（id → kind/value）。
+  **目标级评估与增量重规划（0.3.2）**：有效节点跑完（无失败且至少一个完成）→ 确定性判定 goal 达成；
+  否则在 `planning.goal_eval_enabled=true` 且 `planning.max_loops>0` 时调用 `judge` 做 goal 级评估（可结合未覆盖资产与既有发现，
+  输出 `met/gaps/evidence_refs/reason`，引用必须有效）。未达成且 `loop_count < planning.max_loops` 时 planner 产出增量修订
+  （`reason/gaps/drop/modify/add`）：只能废弃或修改未完成节点，新增节点必须通过依赖/无环/验收/资产锚定校验；
+  修订落库 `plan_revisions`（含 gaps 与增删改快照），计划 revision 递增并记录 `loop_count`，通道发 `plan.revised` 与新增节点
+  `task.created`；被废弃节点状态为 `superseded`（保留原验收判定供审计）。重规划仍受 `limits.max_turns` / `limits.max_tokens` /
+  `limits.run_timeout_minutes` 硬约束；`planning.max_loops=0` 时退回单次计划行为。

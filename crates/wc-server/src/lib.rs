@@ -11,6 +11,7 @@ pub mod assets;
 pub mod auth;
 pub mod cli_probe;
 pub mod cli_tools;
+pub mod config_check;
 pub mod custom_tools;
 pub mod error;
 pub mod llm_records;
@@ -23,6 +24,7 @@ pub mod questions;
 pub mod routes;
 pub mod state;
 pub mod subagents;
+pub mod tool_env;
 pub mod trust;
 
 pub use app::router;

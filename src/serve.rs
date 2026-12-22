@@ -198,8 +198,29 @@ pub fn gc_command(common: &Common) -> anyhow::Result<String> {
     let report = runtime
         .block_on(store.gc_storage(&paths.evidence_dir, &paths.files_dir, &cutoff))
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    // 0.2.0：记忆召回记录清理（保留 30 天 / 2000 行）+ 候选记忆 TTL 过期归档
+    let recall_cutoff =
+        wc_core::clock::format_ms(wc_core::clock::now_ms().saturating_sub(30 * 24 * 3600 * 1000));
+    let recalls_trimmed = runtime
+        .block_on(store.trim_memory_recalls(2000, &recall_cutoff))
+        .unwrap_or(0);
+    let candidate_ttl_days = runtime
+        .block_on(store.setting_value("memory.candidate_ttl_days"))
+        .ok()
+        .and_then(|value| value.as_i64())
+        .unwrap_or(30);
+    let candidates_expired = match runtime.block_on(wc_server::memory::expire_candidates(
+        &store,
+        candidate_ttl_days,
+    )) {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::warn!(%error.message, "过期候选记忆归档失败");
+            0
+        }
+    };
     Ok(format!(
-        "gc 完成：gc evidence_rows={} evidence_files={} attachment_files={} remaining_evidence={} cutoff={}",
+        "gc 完成：gc evidence_rows={} evidence_files={} attachment_files={} remaining_evidence={} cutoff={} memory_recalls_trimmed={} candidates_expired={}",
         report.evidence_rows_removed,
         report.evidence_files_removed,
         report.attachment_files_removed,
@@ -207,7 +228,9 @@ pub fn gc_command(common: &Common) -> anyhow::Result<String> {
             .block_on(store.all_evidence_shas())
             .map(|list| list.len())
             .unwrap_or(0),
-        cutoff
+        cutoff,
+        recalls_trimmed,
+        candidates_expired
     ))
 }
 

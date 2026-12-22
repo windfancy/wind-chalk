@@ -9,7 +9,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::{Result, StoreError};
 
 /// 程序支持到的最新 schema 版本。
-pub const LATEST_VERSION: i64 = 7;
+pub const LATEST_VERSION: i64 = 13;
 
 /// 迁移清单：`(版本, 名称, SQL)`。
 const MIGRATIONS: &[(i64, &str, &str)] = &[
@@ -43,6 +43,36 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         7,
         "0007_finding_verification_approval_scope",
         include_str!("../migrations/0007_finding_verification_approval_scope.sql"),
+    ),
+    (
+        8,
+        "0008_memory_skips",
+        include_str!("../migrations/0008_memory_skips.sql"),
+    ),
+    (
+        9,
+        "0009_finding_reviews",
+        include_str!("../migrations/0009_finding_reviews.sql"),
+    ),
+    (
+        10,
+        "0010_memory_recalls",
+        include_str!("../migrations/0010_memory_recalls.sql"),
+    ),
+    (
+        11,
+        "0011_security_assets",
+        include_str!("../migrations/0011_security_assets.sql"),
+    ),
+    (
+        12,
+        "0012_plan_intent_anchors",
+        include_str!("../migrations/0012_plan_intent_anchors.sql"),
+    ),
+    (
+        13,
+        "0013_goal_loop",
+        include_str!("../migrations/0013_goal_loop.sql"),
     ),
 ];
 
@@ -202,6 +232,37 @@ mod tests {
                 .unwrap();
             assert_eq!(exists, 1, "缺少索引 {index}");
         }
+    }
+
+    #[test]
+    fn plan_intent_anchor_columns_exist() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply(&mut conn).unwrap();
+        for (table, column) in [
+            ("plans", "scope_snapshot_json"),
+            ("plan_nodes", "intent_json"),
+            ("plan_nodes", "asset_ids_json"),
+            ("plans", "goal_status"),
+            ("plans", "loop_count"),
+            ("plans", "goal_criteria_json"),
+        ] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                    params![table, column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "缺少列 {table}.{column}");
+        }
+        let revisions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='plan_revisions'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revisions, 1, "缺少表 plan_revisions");
     }
 
     #[test]

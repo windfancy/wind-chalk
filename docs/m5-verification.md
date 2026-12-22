@@ -93,8 +93,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke.ps1
    比较用 `normalize_memory_text`（折叠空白 + 小写），摘要行（`*_summary`）不参与去重。
 2. **人工写 vs 模型抽取**：`POST /api/memory` 与 `relate` 是人工操作 → 直接 `accepted`；模型抽取只写 `candidate`。
    `edit`/`move` 把长期条目转回 `candidate`（对应 wind-pi 的「转回草稿统一走 `MemoryEntry::draft()`」语义）。
-3. **抽取门控**：只有 `memory` 角色显式绑定（`is_explicitly_bound`）且 `memory.enabled` 才在 `completed` 之后调用抽取；
-   未绑定角色时不产生任何模型调用，也不影响既有运行。
+3. **抽取门控（0.1.1 更正）**：`memory.enabled=true` 且存在可用 memory 角色链（`has_role`，含 executor/激活 profile 兜底）时，
+   在 `completed` 之后调用抽取；0.0.1 记录为 `is_explicitly_bound` 是过时描述，实际自 m7 第四轮起已改为 `has_role` 兜底。
+   跳过原因通过 `system.notice{memory.attempt}` 可见。
 4. **注入预算封顶**：agent 侧按 `memory_recall_tokens` 截断（按行，不切半行），服务层再把它钳到 `compaction 阈值 / 4`，
    保证注入不会把请求顶过统一的 `context.compaction.*` 阈值。
 5. **表结构零迁移**：`memory_entries` / `questions` 都在 `0001_init.sql` 里；`schema_migrations` 仍是 v2。

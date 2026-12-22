@@ -392,6 +392,32 @@ impl SqliteStore {
         .await
     }
 
+    /// 记录一条记忆抽取器决定不记的内容（0.1.1 审计留痕）。
+    pub async fn insert_memory_skip(
+        &self,
+        session_id: &str,
+        run_id: Option<&str>,
+        what: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let id = wc_core::ids::new_id("skip");
+        let now = wc_core::clock::now_rfc3339();
+        let session_id = session_id.to_string();
+        let run_id = run_id.map(str::to_string);
+        let what = what.to_string();
+        let reason = reason.to_string();
+        self.db()
+            .run(move |conn| {
+                conn.execute(
+                    "INSERT INTO memory_skips(id, session_id, run_id, what, reason, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, session_id, run_id, what, reason, now],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
     /// 合并写入 L2 日摘要（同 day 只留一行；按行去重合并）。
     pub async fn upsert_daily_summary(
         &self,
@@ -446,6 +472,143 @@ impl SqliteStore {
         })
         .await
     }
+
+    /// 记录一次记忆召回注入（0.2.0）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_memory_recall(
+        &self,
+        id: &str,
+        session_id: &str,
+        run_id: Option<&str>,
+        query: &str,
+        injected_ids_json: &str,
+        candidates_count: usize,
+        injected_count: usize,
+        block_tokens: usize,
+    ) -> Result<()> {
+        let now = wc_core::clock::now_rfc3339();
+        let id = id.to_string();
+        let session_id = session_id.to_string();
+        let run_id = run_id.map(str::to_string);
+        let query = query.to_string();
+        let injected_ids_json = injected_ids_json.to_string();
+        self.db()
+            .run(move |conn| {
+                conn.execute(
+                    "INSERT INTO memory_recalls(id, session_id, run_id, query, injected_ids_json, candidates_count, injected_count, block_tokens, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        id,
+                        session_id,
+                        run_id,
+                        query,
+                        injected_ids_json,
+                        candidates_count as i64,
+                        injected_count as i64,
+                        block_tokens as i64,
+                        now
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// 列最近召回记录（可按会话过滤；新的在前）。
+    pub async fn list_memory_recalls(
+        &self,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecallRow>> {
+        let session = session_id.map(str::to_string);
+        let limit = limit.clamp(1, 500) as i64;
+        self.db()
+            .run(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT id, session_id, run_id, query, injected_ids_json, candidates_count, injected_count, block_tokens, created_at
+                     FROM memory_recalls
+                     WHERE (?1 IS NULL OR session_id = ?1)
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT ?2",
+                )?;
+                let rows = statement.query_map(params![session, limit], |row| {
+                    Ok(MemoryRecallRow {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        run_id: row.get(2)?,
+                        query: row.get(3)?,
+                        injected_ids_json: row.get(4)?,
+                        candidates_count: row.get(5)?,
+                        injected_count: row.get(6)?,
+                        block_tokens: row.get(7)?,
+                        created_at: row.get(8)?,
+                    })
+                })?;
+                let mut list = Vec::new();
+                for row in rows {
+                    list.push(row?);
+                }
+                Ok(list)
+            })
+            .await
+    }
+
+    /// 清理召回记录：删 `cutoff` 之前的 + 只保留最新 `keep` 条；返回删除条数。
+    pub async fn trim_memory_recalls(&self, keep: usize, cutoff: &str) -> Result<usize> {
+        let cutoff = cutoff.to_string();
+        let keep = keep as i64;
+        self.db()
+            .run(move |conn| {
+                let mut deleted = conn.execute(
+                    "DELETE FROM memory_recalls WHERE created_at < ?1",
+                    params![cutoff],
+                )?;
+                deleted += conn.execute(
+                    "DELETE FROM memory_recalls WHERE id NOT IN (
+                         SELECT id FROM memory_recalls ORDER BY created_at DESC, id DESC LIMIT ?1
+                     )",
+                    params![keep],
+                )?;
+                Ok(deleted)
+            })
+            .await
+    }
+
+    /// 把 `before` 之前未审阅的长期候选归档为 rejected（0.2.0；保留数据，`source_json` 标记原因）。
+    pub async fn expire_candidate_memories(&self, before: &str, now: &str) -> Result<usize> {
+        let before = before.to_string();
+        let now = now.to_string();
+        self.db()
+            .run(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE memory_entries
+                     SET status = 'rejected',
+                         updated_at = ?2,
+                         source_json = CASE
+                             WHEN source_json IS NULL OR source_json = '' THEN '{\"expired_reason\":\"candidate_ttl\"}'
+                             ELSE json_set(source_json, '$.expired_reason', 'candidate_ttl')
+                         END
+                     WHERE scope = 'long_term' AND status = 'candidate' AND updated_at < ?1",
+                    params![before, now],
+                )?;
+                Ok(changed)
+            })
+            .await
+    }
+}
+
+/// 一次召回注入记录（对应 `memory_recalls` 一行）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryRecallRow {
+    pub id: String,
+    pub session_id: String,
+    pub run_id: Option<String>,
+    pub query: String,
+    pub injected_ids_json: String,
+    pub candidates_count: i64,
+    pub injected_count: i64,
+    pub block_tokens: i64,
+    pub created_at: String,
 }
 
 /// 按行去重合并（保序）。

@@ -13,7 +13,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use wc_agent::memory::{
-    MemoryEntry, MemoryKind, MemoryScope, MemoryStore, MemoryWrite, Relation, SourceRef,
+    MemoryEntry, MemoryKind, MemoryScope, MemoryStore, MemoryWrite, RecallRecord, Relation,
+    SourceRef,
 };
 use wc_core::{ApiError, ErrorCode};
 use wc_store::{MemoryFilter, MemoryRow, NewMemory, SqliteStore, memory::normalize_memory_text};
@@ -71,6 +72,42 @@ pub fn today() -> String {
     now.get(..10).unwrap_or("").to_string()
 }
 
+/// 返回 `day` 往前 `n` 天的 `YYYY-MM-DD` 字符串（当日历字段非法时返回 None）。
+fn days_ago(day: &str, n: i64) -> Option<String> {
+    let parts: Vec<i64> = day
+        .split('-')
+        .map(|p| p.parse().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if parts.len() != 3 {
+        return None;
+    }
+    let (y, m, d) = (parts[0], parts[1], parts[2]);
+    // 用 civil-date 天数序号换算，避免引入 chrono 依赖。
+    let days_from_civil = |y: i64, m: i64, d: i64| -> i64 {
+        let y = y - if m <= 2 { 1 } else { 0 };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let mp = m + if m > 2 { -3 } else { 9 };
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146097 + doe - 719468
+    };
+    let civil_from_days = |z: i64| -> (i64, i64, i64) {
+        let z = z + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = mp + if mp < 10 { 3 } else { -9 };
+        (y + if m <= 2 { 1 } else { 0 }, m, d)
+    };
+    let (y, m, d) = civil_from_days(days_from_civil(y, m, d) - n);
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
 /// SQLite 记忆存储（给 agent 的 `MemoryStore`）。
 pub struct SqliteMemoryStore {
     store: Arc<SqliteStore>,
@@ -109,8 +146,8 @@ impl MemoryStore for SqliteMemoryStore {
             .await
             .map_err(|error| error.to_string())?;
         entries.extend(l1.into_iter().map(entry_from_row));
-        // L2：最近几天（含今天）的日摘要
-        let l2 = self
+        // L2：最近 3 天（含今天）的日摘要。0.1.1：按 day 过滤，避免拿任意旧摘要。
+        let mut l2 = self
             .store
             .list_memory(MemoryFilter {
                 scope: Some("daily".into()),
@@ -120,7 +157,11 @@ impl MemoryStore for SqliteMemoryStore {
             })
             .await
             .map_err(|error| error.to_string())?;
-        let _ = day;
+        if !day.is_empty()
+            && let Some(cutoff) = days_ago(day, 2)
+        {
+            l2.retain(|row| row.day.as_deref().is_some_and(|d| d >= cutoff.as_str()));
+        }
         entries.extend(l2.into_iter().map(entry_from_row));
         // L3：已接受的长期条目
         let l3 = self
@@ -252,8 +293,57 @@ impl MemoryStore for SqliteMemoryStore {
     }
 
     async fn delete_entry(&self, id: &str) -> Result<bool, String> {
+        // 0.1.1：模型提出的 delete 不硬删。已接受的长期条目转 rejected 待人工确认；
+        // 其余（候选/摘要）才硬删。避免模型一次误判永久丢失事实。
+        let Some(row) = self
+            .store
+            .get_memory(id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(false);
+        };
+        if row.scope == "long_term" && row.status == "accepted" {
+            return self
+                .store
+                .set_memory_status(id, "rejected")
+                .await
+                .map_err(|error| error.to_string());
+        }
         self.store
             .delete_memory(id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn record_skip(
+        &self,
+        session_id: &str,
+        run_id: Option<&str>,
+        what: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        self.store
+            .insert_memory_skip(session_id, run_id, what, reason)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn record_recall(&self, record: RecallRecord) -> Result<(), String> {
+        let injected_ids_json =
+            serde_json::to_string(&record.injected_ids).unwrap_or_else(|_| "[]".to_string());
+        let id = wc_core::ids::new_id("rc");
+        self.store
+            .insert_memory_recall(
+                &id,
+                &record.session_id,
+                record.run_id.as_deref(),
+                &record.query,
+                &injected_ids_json,
+                record.candidates_count,
+                record.injected_count,
+                record.block_tokens,
+            )
             .await
             .map_err(|error| error.to_string())
     }
@@ -752,9 +842,96 @@ pub async fn list(store: &SqliteStore, filter: MemoryFilter) -> Result<Vec<Memor
     Ok(rows.into_iter().map(entry_from_row).collect())
 }
 
+/// `POST /api/memory/bulk`：批量接受/拒绝/删除（逐条结果，不整体失败）。
+pub async fn bulk(store: &SqliteStore, ids: Vec<String>, action: &str) -> Result<Value, ApiError> {
+    if ids.is_empty() {
+        return Err(invalid("ids", "ids 不能为空"));
+    }
+    if ids.len() > 200 {
+        return Err(invalid("ids", "一次最多处理 200 条"));
+    }
+    if !matches!(action, "accept" | "reject" | "delete") {
+        return Err(invalid("action", "action 只能是 accept / reject / delete"));
+    }
+    let mut results = Vec::new();
+    let mut applied = 0usize;
+    for id in &ids {
+        let outcome: Result<(), ApiError> = match action {
+            "accept" => accept(store, id).await.map(|_| ()),
+            "reject" => reject(store, id).await.map(|_| ()),
+            _ => match store.delete_memory(id).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(not_found(id)),
+                Err(error) => Err(error.to_api()),
+            },
+        };
+        match outcome {
+            Ok(()) => {
+                applied += 1;
+                results.push(json!({ "id": id, "ok": true }));
+            }
+            Err(error) => {
+                results.push(json!({ "id": id, "ok": false, "error": error.message }));
+            }
+        }
+    }
+    Ok(json!({
+        "action": action,
+        "applied": applied,
+        "failed": results.len() - applied,
+        "results": results,
+    }))
+}
+
+/// 把超过 TTL 未审阅的长期候选归档为 rejected（`memory.candidate_ttl_days`，0 = 关闭）。
+pub async fn expire_candidates(store: &SqliteStore, ttl_days: i64) -> Result<usize, ApiError> {
+    if ttl_days <= 0 {
+        return Ok(0);
+    }
+    let today = today();
+    let Some(cutoff_day) = days_ago(&today, ttl_days) else {
+        return Ok(0);
+    };
+    let cutoff = format!("{cutoff_day}T00:00:00.000Z");
+    let now = wc_core::clock::now_rfc3339();
+    store
+        .expire_candidate_memories(&cutoff, &now)
+        .await
+        .map_err(|error| error.to_api())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn days_ago_handles_month_and_year_boundaries() {
+        assert_eq!(days_ago("2026-12-21", 2).as_deref(), Some("2026-12-19"));
+        assert_eq!(days_ago("2026-01-01", 1).as_deref(), Some("2025-12-31"));
+        assert_eq!(days_ago("2024-03-01", 1).as_deref(), Some("2024-02-29"));
+        assert_eq!(days_ago("not-a-date", 2), None);
+    }
+
+    #[tokio::test]
+    async fn record_skip_persists_audit_row() {
+        let (store, _dir) = memory_store().await;
+        store
+            .insert_memory_skip("s_skip", Some("r_1"), "一次性的执行细节", "不可复用")
+            .await
+            .unwrap();
+        let count: i64 = store
+            .db()
+            .run(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM memory_skips WHERE session_id = 's_skip'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
 
     async fn memory_store() -> (Arc<SqliteStore>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();

@@ -336,6 +336,10 @@ impl AgentStore for MemoryAgentStore {
             revision: plan.revision,
             status: plan.status.clone(),
             analysis: plan.analysis.clone(),
+            scope_snapshot_json: plan.scope_snapshot_json.clone(),
+            goal_status: plan.goal_status.clone(),
+            loop_count: plan.loop_count,
+            goal_criteria_json: plan.goal_criteria_json.clone(),
             nodes: plan
                 .nodes
                 .iter()
@@ -353,6 +357,9 @@ impl AgentStore for MemoryAgentStore {
                         depends_on: node.depends_on.clone(),
                         tool_hint: node.tool_hint.clone(),
                         acceptance_json: node.acceptance_json.clone(),
+                        intent_json: node.intent_json.clone(),
+                        asset_ids: node.asset_ids.clone(),
+                        verdict_json: node.verdict_json.clone(),
                         attempts,
                         position: node.position,
                     }

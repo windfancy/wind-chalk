@@ -47,6 +47,8 @@ pub enum NodeStatus {
     Done,
     Failed,
     Skipped,
+    /// 增量重规划废弃的节点（保留在计划里做审计，不再调度）。
+    Superseded,
 }
 
 impl NodeStatus {
@@ -58,6 +60,7 @@ impl NodeStatus {
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Skipped => "skipped",
+            Self::Superseded => "superseded",
         }
     }
 
@@ -69,13 +72,17 @@ impl NodeStatus {
             "done" => Some(Self::Done),
             "failed" => Some(Self::Failed),
             "skipped" => Some(Self::Skipped),
+            "superseded" => Some(Self::Superseded),
             _ => None,
         }
     }
 
     /// 是否已经结束（不再被调度）。
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Done | Self::Failed | Self::Skipped)
+        matches!(
+            self,
+            Self::Done | Self::Failed | Self::Skipped | Self::Superseded
+        )
     }
 }
 
@@ -103,14 +110,18 @@ pub enum Acceptance {
     },
     /// 留给后续 Check 节点或人工；本节点不自证。
     Deferred,
-    /// 需要人工/judge 判定。
-    Manual,
+    /// 需要 judge 判定：必须带**可判定的判据**（0.1.1）。
+    /// 没有判据的 manual 验收在 parse_plan 阶段即被拒绝，不会生成"无法判定"的节点。
+    Manual {
+        #[serde(default)]
+        criteria: String,
+    },
 }
 
 impl Acceptance {
-    /// 是否需要模型/人工判定（而不是确定性执行）。
+    /// 是否需要 judge 判定（而不是确定性执行）。
     pub fn needs_judgement(&self) -> bool {
-        matches!(self, Self::Manual)
+        matches!(self, Self::Manual { .. })
     }
 
     /// 是否是可判定的确定性验收。
@@ -124,13 +135,74 @@ impl Acceptance {
             Self::Command { command, .. } => format!("命令: {}", command),
             Self::Artifact { path, .. } => format!("产物: {path}"),
             Self::Deferred => "待后续/人工".to_string(),
-            Self::Manual => "人工语义判定".to_string(),
+            Self::Manual { criteria } => format!("语义判定：{}", criteria),
         }
     }
 }
 
 fn default_kind() -> NodeKind {
     NodeKind::Work
+}
+
+/// 攻击意图（安全测试节点）：锚定资产上的攻击假设、验证方式与证据要求。
+///
+/// 通用工程节点可以不带；安全测试目标下由 planner 产出并随计划落库，
+/// 执行节点指令与计划面板都会展示，评估与报告可据此核对「假设是否被验证」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct AttackIntent {
+    /// 攻击假设：怀疑目标存在什么问题。
+    #[serde(default)]
+    pub hypothesis: String,
+    /// 漏洞 / 风险类别（如 idor / sqli / xss / exposure / misconfig / secret）。
+    #[serde(default)]
+    pub vuln_class: String,
+    /// 验证方式：用什么工具/请求与判定条件验证该假设。
+    #[serde(default)]
+    pub verify_method: String,
+    /// 证据要求：需要保留哪些证据（请求/响应/命令输出/文件等）。
+    #[serde(default)]
+    pub evidence_required: String,
+    /// 预期严重度（low / medium / high / critical，可选）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+}
+
+impl AttackIntent {
+    /// 单行摘要（计划概览、节点指令与通道事件用）。
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.hypothesis.is_empty() {
+            parts.push(format!("假设：{}", self.hypothesis));
+        }
+        if !self.vuln_class.is_empty() {
+            parts.push(format!("类别：{}", self.vuln_class));
+        }
+        if !self.verify_method.is_empty() {
+            parts.push(format!("验证：{}", self.verify_method));
+        }
+        if !self.evidence_required.is_empty() {
+            parts.push(format!("证据：{}", self.evidence_required));
+        }
+        if let Some(severity) = self
+            .severity
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            parts.push(format!("严重度：{severity}"));
+        }
+        parts.join("；")
+    }
+}
+
+/// 规划时可锚定的资产（由服务层按当前 `TargetScope` 过滤后提供）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanAsset {
+    pub id: String,
+    pub kind: String,
+    pub value: String,
+    #[serde(default)]
+    pub label: String,
 }
 
 /// 计划节点。
@@ -149,6 +221,12 @@ pub struct PlanNode {
     pub tool_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<Acceptance>,
+    /// 攻击意图（安全测试节点）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<AttackIntent>,
+    /// 锚定的资产 id（必须来自规划时提供的资产清单）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asset_ids: Vec<String>,
 }
 
 /// 计划。
@@ -241,6 +319,65 @@ pub fn normalize_acceptance_command(command: &str) -> String {
     }
 }
 
+/// 当前宿主平台优先使用的 shell 工具名。
+///
+/// 约定（0.1.1）：Windows 一律 `powershell`，Linux/macOS 一律 `bash`。
+/// 验收命令、执行器提示都以此为准，避免 planner 生成跨平台不兼容的命令。
+pub fn shell_for_host() -> &'static str {
+    if cfg!(windows) { "powershell" } else { "bash" }
+}
+
+/// 把 `/mnt/<drive>/path` 形式的 WSL 路径转成 Windows 盘符路径 `D:\path`。
+fn convert_wsl_paths(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if i + 5 <= chars.len()
+            && chars[i] == '/'
+            && chars[i + 1] == 'm'
+            && chars[i + 2] == 'n'
+            && chars[i + 3] == 't'
+            && chars[i + 4] == '/'
+            && i + 5 < chars.len()
+            && chars[i + 5].is_ascii_alphabetic()
+            && i + 6 < chars.len()
+            && chars[i + 6] == '/'
+        {
+            out.push(chars[i + 5].to_ascii_uppercase());
+            out.push_str(":\\");
+            i += 7;
+            while i < chars.len() {
+                if chars[i] == '/' {
+                    out.push('\\');
+                } else {
+                    out.push(chars[i]);
+                }
+                i += 1;
+            }
+            break;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// 按目标 shell 规范化验收命令，保证命令语法与执行工具一致。
+///
+/// - 先剥掉多余的 shell 包装（`powershell -Command "..."` / `bash -c '...'` 等），
+///   避免外层展开 `$var` 或 `&&` 被错误解析；
+/// - Windows/powershell：`&&` 改为 `;`，`/mnt/<d>/path` 改为 `<D>:\path`；
+/// - Linux/bash：保留 `&&`，不改路径。
+pub fn normalize_for_shell(command: &str, shell: &str) -> String {
+    let base = normalize_acceptance_command(command);
+    if shell == "powershell" {
+        convert_wsl_paths(&base.replace("&&", ";"))
+    } else {
+        base
+    }
+}
+
 pub fn parse_plan(mut plan: Plan, max_nodes: usize) -> Result<Plan, PlanError> {
     plan.objective = plan.objective.trim().to_string();
     if plan.objective.is_empty() {
@@ -261,7 +398,26 @@ pub fn parse_plan(mut plan: Plan, max_nodes: usize) -> Result<Plan, PlanError> {
         node.node_key = node.node_key.trim().to_string();
         node.title = node.title.trim().to_string();
         if let Some(Acceptance::Command { command, .. }) = &mut node.acceptance {
-            *command = normalize_acceptance_command(command);
+            *command = normalize_for_shell(command, shell_for_host());
+            // Windows 下 `&&` 在 PowerShell 非法；转换后仍有说明藏在引号里，交回 planner 修重试。
+            if cfg!(windows) && command.contains("&&") {
+                return Err(PlanError::new(format!(
+                    "节点 {} 的验收命令含 PowerShell 不支持的 &&：{}",
+                    node.node_key, command
+                )));
+            }
+        }
+        // 0.1.1：manual 验收必须带可判定判据；无判据直接拒，让 planner 修复重试，
+        // 而不是生成"无法判定"的节点再让 judge 判失败。
+        if let Some(Acceptance::Manual { criteria }) = &mut node.acceptance {
+            *criteria = criteria.trim().to_string();
+            let chars = criteria.chars().count();
+            if chars < 8 {
+                return Err(PlanError::new(format!(
+                    "节点 {} 的 manual 验收缺少可判定判据（需 ≥8 字符的具体条件，如\"报告含端口清单且 ≥200 字节\"）：{}",
+                    node.node_key, criteria
+                )));
+            }
         }
         if node.node_key.is_empty() {
             return Err(PlanError::new("节点缺少 node_key/id"));
@@ -282,6 +438,34 @@ pub fn parse_plan(mut plan: Plan, max_nodes: usize) -> Result<Plan, PlanError> {
             deps.push(dep);
         }
         node.depends_on = deps;
+        // 攻击意图规范化与最小校验：写了 intent 就必须有假设与验证方式（防空壳意图）。
+        if let Some(intent) = &mut node.intent {
+            intent.hypothesis = intent.hypothesis.trim().to_string();
+            intent.vuln_class = intent.vuln_class.trim().to_string();
+            intent.verify_method = intent.verify_method.trim().to_string();
+            intent.evidence_required = intent.evidence_required.trim().to_string();
+            intent.severity = intent
+                .severity
+                .as_deref()
+                .map(|text| text.trim().to_ascii_lowercase())
+                .filter(|text| !text.is_empty());
+            if intent.hypothesis.is_empty() || intent.verify_method.is_empty() {
+                return Err(PlanError::new(format!(
+                    "节点 {} 的 intent 缺少攻击假设 hypothesis 或验证方式 verify_method（安全测试节点必须写清怀疑什么、怎么验证）",
+                    node.node_key
+                )));
+            }
+        }
+        // 资产锚定去重并保持顺序（存在性/范围由 validate_asset_anchors 按当前资产清单校验）。
+        let mut assets: Vec<String> = Vec::new();
+        for asset_id in &node.asset_ids {
+            let asset_id = asset_id.trim().to_string();
+            if asset_id.is_empty() || assets.contains(&asset_id) {
+                continue;
+            }
+            assets.push(asset_id);
+        }
+        node.asset_ids = assets;
     }
 
     // 依赖存在性 + 自指
@@ -322,6 +506,257 @@ pub fn parse_plan(mut plan: Plan, max_nodes: usize) -> Result<Plan, PlanError> {
     // 无环（Kahn 拓扑排序）
     plan.topo_order()?;
     Ok(plan)
+}
+
+/// 校验计划节点锚定的资产 id 都存在于 `allowed`（服务层已按当前 `TargetScope` 过滤）。
+///
+/// 模型可能编造资产 id 或锚定范围外资产；不通过时由 planner 的修复重试让模型改写。
+pub fn validate_asset_anchors(plan: &Plan, allowed: &[PlanAsset]) -> Result<(), PlanError> {
+    if plan.nodes.iter().all(|node| node.asset_ids.is_empty()) {
+        return Ok(());
+    }
+    let known: BTreeSet<&str> = allowed.iter().map(|asset| asset.id.as_str()).collect();
+    for node in &plan.nodes {
+        for asset_id in &node.asset_ids {
+            if !known.contains(asset_id.as_str()) {
+                return Err(PlanError::new(format!(
+                    "节点 {} 锚定了不存在或不在当前授权范围内的资产 id「{asset_id}」：asset_ids 只能使用资产清单里的 id（当前可用 {} 个）",
+                    node.node_key,
+                    allowed.len()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 增量重规划修订（planner 输出；只描述相对当前计划的增删改）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PlanRevision {
+    /// 为什么这样修订（必填）。
+    #[serde(default)]
+    pub reason: String,
+    /// 当前未达成/未验证的方向（驱动修订）。
+    #[serde(default)]
+    pub gaps: Vec<String>,
+    /// 要废弃的节点 id（不能是已完成/运行中节点）。
+    #[serde(default)]
+    pub drop: Vec<String>,
+    /// 替换未完成节点定义（node_key 必须已存在）。
+    #[serde(default)]
+    pub modify: Vec<PlanNode>,
+    /// 新增节点（node_key 不得与现有节点重复）。
+    #[serde(default)]
+    pub add: Vec<PlanNode>,
+}
+
+/// 应用修订后的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedRevision {
+    /// 新计划：有效节点在前（含修改/新增），被废弃节点按原定义附在末尾（状态由调用方置 Superseded）。
+    pub plan: Plan,
+    pub gaps: Vec<String>,
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub dropped: Vec<String>,
+}
+
+/// 应用一份增量修订并校验结果计划（节点数上限 / 依赖存在无环 / 验收可判定 / 资产锚定）。
+///
+/// 规则：
+/// - `reason` 必填；`drop` 只能废弃未完成节点（已完成/运行中节点不可废弃）；
+/// - `modify` 只能替换未完成节点（同 `node_key`），会重置该节点定义；
+/// - `add` 的 `node_key` 不能与现有节点（含被废弃节点）重复；
+/// - 有效节点（未被废弃）必须通过 [`parse_plan`] 与 [`validate_asset_anchors`]：
+///   任何有效节点不得依赖被废弃节点，不得成环，总数不超过 `max_nodes`；
+/// - 被废弃节点保留原定义附在计划末尾，调用方负责把状态置为 `Superseded`。
+pub fn apply_revision(
+    plan: &Plan,
+    statuses: &HashMap<String, NodeStatus>,
+    revision: PlanRevision,
+    max_nodes: usize,
+    assets: &[PlanAsset],
+) -> Result<AppliedRevision, PlanError> {
+    let reason = revision.reason.trim().to_string();
+    if reason.is_empty() {
+        return Err(PlanError::new("重规划修订缺少 reason（必须说明为什么修订）"));
+    }
+    let mut gaps: Vec<String> = Vec::new();
+    for gap in &revision.gaps {
+        let gap = gap.trim().to_string();
+        if !gap.is_empty() && !gaps.contains(&gap) {
+            gaps.push(gap);
+        }
+    }
+
+    let status_of = |key: &str| statuses.get(key).copied().unwrap_or(NodeStatus::Pending);
+    let existing: BTreeSet<&str> = plan.nodes.iter().map(|node| node.node_key.as_str()).collect();
+    if revision.drop.is_empty() && revision.modify.is_empty() && revision.add.is_empty() {
+        return Err(PlanError::new(
+            "重规划修订没有任何改动（drop / modify / add 至少需要一项）",
+        ));
+    }
+
+    // drop：去重 + 存在性 + 只能废弃未完成节点
+    let mut dropped: Vec<String> = Vec::new();
+    for key in &revision.drop {
+        let key = key.trim().to_string();
+        if key.is_empty() || dropped.contains(&key) {
+            continue;
+        }
+        if !existing.contains(key.as_str()) {
+            return Err(PlanError::new(format!("修订要废弃的节点不存在: {key}")));
+        }
+        match status_of(&key) {
+            NodeStatus::Done => {
+                return Err(PlanError::new(format!(
+                    "已完成节点 {key} 不能废弃（drop 只能用于未完成节点）"
+                )));
+            }
+            NodeStatus::Running => {
+                return Err(PlanError::new(format!(
+                    "运行中节点 {key} 不能废弃（请在节点结束后再修订）"
+                )));
+            }
+            _ => {}
+        }
+        dropped.push(key);
+    }
+
+    // modify：去重 + 存在性 + 只能修改未完成节点
+    let mut modified_map: HashMap<String, PlanNode> = HashMap::new();
+    for node in &revision.modify {
+        let key = node.node_key.trim().to_string();
+        if key.is_empty() {
+            return Err(PlanError::new("modify 里的节点缺少 node_key/id"));
+        }
+        if !existing.contains(key.as_str()) {
+            return Err(PlanError::new(format!(
+                "modify 引用了不存在的节点 {key}（新节点请放 add）"
+            )));
+        }
+        if dropped.contains(&key) {
+            return Err(PlanError::new(format!("节点 {key} 不能同时 drop 和 modify")));
+        }
+        if modified_map.contains_key(&key) {
+            return Err(PlanError::new(format!("modify 重复修改节点 {key}")));
+        }
+        match status_of(&key) {
+            NodeStatus::Done => {
+                return Err(PlanError::new(format!(
+                    "已完成节点 {key} 不能修改（modify 只能用于未完成节点）"
+                )));
+            }
+            NodeStatus::Running => {
+                return Err(PlanError::new(format!(
+                    "运行中节点 {key} 不能修改（请在节点结束后再修订）"
+                )));
+            }
+            _ => {}
+        }
+        modified_map.insert(key, node.clone());
+    }
+
+    // add：id 不得与现有节点（含被废弃节点）重复、彼此不得重复
+    let mut added_keys: BTreeSet<String> = BTreeSet::new();
+    for node in &revision.add {
+        let key = node.node_key.trim().to_string();
+        if key.is_empty() {
+            return Err(PlanError::new("add 里的节点缺少 node_key/id"));
+        }
+        if existing.contains(key.as_str()) {
+            return Err(PlanError::new(format!(
+                "add 的节点 id 与现有节点重复: {key}（修改现有节点请用 modify）"
+            )));
+        }
+        if !added_keys.insert(key.clone()) {
+            return Err(PlanError::new(format!("add 的节点 id 重复: {key}")));
+        }
+    }
+
+    // 组装有效计划（不含被废弃节点）：保留/修改现有未废弃节点 + 追加新增节点
+    let mut active_nodes: Vec<PlanNode> = Vec::new();
+    for node in &plan.nodes {
+        if dropped.contains(&node.node_key) {
+            continue;
+        }
+        if let Some(replacement) = modified_map.get(&node.node_key) {
+            let mut replacement = replacement.clone();
+            replacement.node_key = node.node_key.clone();
+            active_nodes.push(replacement);
+        } else {
+            active_nodes.push(node.clone());
+        }
+    }
+    active_nodes.extend(revision.add.iter().cloned());
+
+    let active = parse_plan(
+        Plan {
+            objective: plan.objective.clone(),
+            analysis: plan.analysis.clone(),
+            nodes: active_nodes,
+        },
+        max_nodes,
+    )?;
+    validate_asset_anchors(&active, assets)?;
+
+    // 记录修改/新增（按规范化后的 key；保持顺序）
+    let modified: Vec<String> = plan
+        .nodes
+        .iter()
+        .filter(|node| modified_map.contains_key(&node.node_key))
+        .map(|node| node.node_key.clone())
+        .collect();
+    let added: Vec<String> = active
+        .nodes
+        .iter()
+        .filter(|node| added_keys.contains(&node.node_key))
+        .map(|node| node.node_key.clone())
+        .collect();
+
+    // 被废弃节点按原定义附在末尾（状态由调用方置 Superseded）
+    let superseded_nodes: Vec<PlanNode> = plan
+        .nodes
+        .iter()
+        .filter(|node| dropped.contains(&node.node_key))
+        .cloned()
+        .collect();
+    let mut nodes = active.nodes;
+    nodes.extend(superseded_nodes);
+
+    Ok(AppliedRevision {
+        plan: Plan {
+            objective: active.objective,
+            analysis: active.analysis,
+            nodes,
+        },
+        gaps,
+        added,
+        modified,
+        dropped,
+    })
+}
+
+/// 目标级验收判据快照：目标 + 每个 check 节点的验收要点（goal 评估与重规划用）。
+pub fn goal_criteria(plan: &Plan) -> Vec<String> {
+    let mut criteria = vec![format!("目标：{}", plan.objective)];
+    for node in &plan.nodes {
+        if node.kind == NodeKind::Check {
+            criteria.push(format!(
+                "check 节点 {}：{}（验收：{}）",
+                node.node_key,
+                node.title,
+                node.acceptance
+                    .as_ref()
+                    .map(|acceptance| acceptance.summary())
+                    .unwrap_or_else(|| "无".to_string())
+            ));
+        }
+    }
+    if criteria.len() == 1 {
+        criteria.push("所有 work 节点通过验收且无失败节点".to_string());
+    }
+    criteria
 }
 
 impl Plan {
@@ -389,17 +824,18 @@ impl Plan {
         self.ready_nodes(statuses).into_iter().next()
     }
 
-    /// 是否全部节点都已终态且至少有一个 Done。
+    /// 是否全部节点都已终态且至少有一个 Done（Superseded 视为已废弃、不阻塞完成）。
     pub fn all_done(&self, statuses: &HashMap<String, NodeStatus>) -> bool {
-        self.nodes.iter().all(|node| {
-            matches!(
-                statuses
-                    .get(&node.node_key)
-                    .copied()
-                    .unwrap_or(NodeStatus::Pending),
-                NodeStatus::Done | NodeStatus::Skipped
-            )
-        })
+        let status_of = |key: &str| statuses.get(key).copied().unwrap_or(NodeStatus::Pending);
+        let mut has_done = false;
+        for node in &self.nodes {
+            match status_of(&node.node_key) {
+                NodeStatus::Done => has_done = true,
+                NodeStatus::Skipped | NodeStatus::Superseded => {}
+                _ => return false,
+            }
+        }
+        has_done
     }
 
     /// 有没有节点失败。
@@ -461,6 +897,8 @@ mod tests {
                     depends_on: vec![],
                     tool_hint: None,
                     acceptance: ok_acceptance(),
+                    intent: None,
+                    asset_ids: vec![],
                 },
                 PlanNode {
                     node_key: "T2".into(),
@@ -469,6 +907,8 @@ mod tests {
                     depends_on: vec!["T1".into()],
                     tool_hint: None,
                     acceptance: ok_acceptance(),
+                    intent: None,
+                    asset_ids: vec![],
                 },
                 PlanNode {
                     node_key: "C1".into(),
@@ -483,6 +923,8 @@ mod tests {
                         expect_exit: 0,
                         stdout_contains: Some("200".into()),
                     }),
+                    intent: None,
+                    asset_ids: vec![],
                 },
             ],
         }
@@ -544,6 +986,8 @@ mod tests {
                     depends_on: vec!["B".into()],
                     tool_hint: None,
                     acceptance: ok_acceptance(),
+                    intent: None,
+                    asset_ids: vec![],
                 },
                 PlanNode {
                     node_key: "B".into(),
@@ -552,6 +996,8 @@ mod tests {
                     depends_on: vec!["A".into()],
                     tool_hint: None,
                     acceptance: ok_acceptance(),
+                    intent: None,
+                    asset_ids: vec![],
                 },
             ],
         };
@@ -567,7 +1013,9 @@ mod tests {
         assert!(error.message.contains("缺少验收定义"), "{error}");
 
         let mut plan = valid_plan();
-        plan.nodes[2].acceptance = Some(Acceptance::Manual);
+        plan.nodes[2].acceptance = Some(Acceptance::Manual {
+            criteria: "报告包含端口清单且不少于200字节".into(),
+        });
         let error = parse_plan(plan, MAX_PLAN_NODES).unwrap_err();
         assert!(error.message.contains("不可判定"), "{error}");
 
@@ -594,7 +1042,7 @@ mod tests {
             "objective": "目标",
             "nodes": [
                 { "id": "T1", "title": "第一步",
-                  "acceptance": { "kind": "manual", "text": "完成第一步" } },
+                  "acceptance": { "kind": "manual", "criteria": "完成第一步且产物不少于200字节" } },
                 { "id": "C1", "title": "验收", "kind": "check", "depends_on": ["T1"],
                   "acceptance": { "kind": "command", "command": "true" } }
             ]
@@ -631,7 +1079,12 @@ mod tests {
         assert!(value.get("stdout_contains").is_none(), "None 应被跳过");
         assert!(acceptance.is_deterministic());
         assert!(!acceptance.needs_judgement());
-        assert!(Acceptance::Manual.needs_judgement());
+        assert!(
+            Acceptance::Manual {
+                criteria: "报告包含端口清单且不少于200字节".into()
+            }
+            .needs_judgement()
+        );
         assert!(!Acceptance::Deferred.is_deterministic());
     }
 
@@ -671,5 +1124,346 @@ mod tests {
         statuses.insert("T1".into(), NodeStatus::Done);
         statuses.insert("T2".into(), NodeStatus::Failed);
         assert!(plan.ready_nodes(&statuses).is_empty());
+    }
+
+    #[test]
+    fn shell_for_host_is_platform_specific() {
+        let shell = shell_for_host();
+        assert!(matches!(shell, "powershell" | "bash"));
+        #[cfg(windows)]
+        assert_eq!(shell, "powershell");
+        #[cfg(not(windows))]
+        assert_eq!(shell, "bash");
+    }
+
+    #[test]
+    fn normalize_for_shell_powershell_converts_and_or_and_wsl_paths() {
+        let out = normalize_for_shell(
+            "cd /mnt/e/github/wind-chalk && git status && echo ok",
+            "powershell",
+        );
+        assert!(!out.contains("&&"), "PowerShell 不接受 &&: {out}");
+        assert!(!out.contains("/mnt/"), "WSL 路径未转换: {out}");
+        assert!(
+            out.contains("E:\\github\\wind-chalk"),
+            "路径转换错误: {out}"
+        );
+        assert!(out.contains(';'), "应以 ; 分隔: {out}");
+    }
+
+    #[test]
+    fn normalize_for_shell_bash_keeps_and_or_and_paths() {
+        let out = normalize_for_shell("cd /home/x && git status", "bash");
+        assert_eq!(out, "cd /home/x && git status");
+    }
+
+    #[test]
+    fn normalize_for_shell_unwraps_nested_shell() {
+        let out = normalize_for_shell(
+            "powershell -NoProfile -Command \"Write-Output 'ok'\"",
+            "powershell",
+        );
+        assert_eq!(out, "Write-Output 'ok'", "应剥掉外层 shell: {out}");
+    }
+
+    #[test]
+    fn intent_and_asset_anchors_parse_normalize_and_validate() {
+        let raw = json!({
+            "objective": "验证 IDOR",
+            "nodes": [
+                { "id": "T1", "title": "三视角对比 /api/order",
+                  "intent": {
+                    "hypothesis": "  低权用户可读取他人订单  ",
+                    "vuln_class": "IDOR",
+                    "verify_method": "用低权 token 重放 /api/order/1001 对比响应",
+                    "evidence_required": "三视角请求与响应原文",
+                    "severity": "HIGH"
+                  },
+                  "asset_ids": ["asset_1", " asset_1 ", "", "asset_2"],
+                  "acceptance": { "kind": "manual", "criteria": "对比结果有明确越权证据且不少于20字节" } }
+            ]
+        });
+        let plan: Plan = serde_json::from_value(raw).unwrap();
+        let plan = parse_plan(plan, MAX_PLAN_NODES).unwrap();
+        let node = &plan.nodes[0];
+        let intent = node.intent.as_ref().unwrap();
+        assert_eq!(intent.hypothesis, "低权用户可读取他人订单");
+        assert_eq!(intent.vuln_class, "IDOR");
+        assert_eq!(intent.severity.as_deref(), Some("high"));
+        assert_eq!(
+            node.asset_ids,
+            vec!["asset_1".to_string(), "asset_2".to_string()]
+        );
+        assert!(intent.summary().contains("假设："));
+        assert!(intent.summary().contains("验证："));
+
+        let only_one = vec![PlanAsset {
+            id: "asset_1".into(),
+            kind: "endpoint".into(),
+            value: "https://example.com/api/order".into(),
+            label: String::new(),
+        }];
+        let error = validate_asset_anchors(&plan, &only_one).unwrap_err();
+        assert!(error.message.contains("asset_2"), "{error}");
+        assert!(error.message.contains("授权范围"), "{error}");
+
+        let both = vec![
+            PlanAsset {
+                id: "asset_1".into(),
+                kind: "endpoint".into(),
+                value: "https://example.com/api/order".into(),
+                label: String::new(),
+            },
+            PlanAsset {
+                id: "asset_2".into(),
+                kind: "endpoint".into(),
+                value: "https://example.com/api/user".into(),
+                label: String::new(),
+            },
+        ];
+        assert!(validate_asset_anchors(&plan, &both).is_ok());
+    }
+
+    #[test]
+    fn intent_without_hypothesis_or_verify_method_is_rejected() {
+        let mut plan = valid_plan();
+        plan.nodes[0].intent = Some(AttackIntent {
+            hypothesis: "  ".into(),
+            vuln_class: "sqli".into(),
+            verify_method: "布尔盲注对比".into(),
+            evidence_required: "响应差异".into(),
+            severity: None,
+        });
+        let error = parse_plan(plan, MAX_PLAN_NODES).unwrap_err();
+        assert!(error.message.contains("缺少攻击假设"), "{error}");
+
+        let mut plan = valid_plan();
+        plan.nodes[0].intent = Some(AttackIntent {
+            hypothesis: "登录接口存在 SQL 注入".into(),
+            vuln_class: "sqli".into(),
+            verify_method: " ".into(),
+            evidence_required: "响应差异".into(),
+            severity: None,
+        });
+        let error = parse_plan(plan, MAX_PLAN_NODES).unwrap_err();
+        assert!(error.message.contains("缺少攻击假设"), "{error}");
+    }
+
+    #[test]
+    fn anchors_without_allowed_assets_are_rejected() {
+        let mut plan = valid_plan();
+        plan.nodes[0].asset_ids = vec!["asset_ghost".into()];
+        let error = validate_asset_anchors(&plan, &[]).unwrap_err();
+        assert!(error.message.contains("asset_ghost"), "{error}");
+    }
+
+    #[test]
+    fn apply_revision_keeps_done_drops_failed_and_adds_nodes() {
+        let plan = parse_plan(valid_plan(), MAX_PLAN_NODES).unwrap();
+        let mut statuses = HashMap::new();
+        statuses.insert("T1".to_string(), NodeStatus::Done);
+        statuses.insert("T2".to_string(), NodeStatus::Failed);
+        let revision = PlanRevision {
+            reason: "T2 失败，改用新方案".into(),
+            gaps: vec![
+                "节点 T2 失败".into(),
+                "  ".into(),
+                "节点 T2 失败".into(),
+            ],
+            drop: vec!["T2".into(), "C1".into()],
+            modify: vec![],
+            add: vec![PlanNode {
+                node_key: "T3".into(),
+                title: "新方案".into(),
+                kind: NodeKind::Work,
+                depends_on: vec!["T1".into()],
+                tool_hint: None,
+                acceptance: ok_acceptance(),
+                intent: None,
+                asset_ids: vec![],
+            }],
+        };
+        let applied = apply_revision(&plan, &statuses, revision, MAX_PLAN_NODES, &[]).unwrap();
+        assert_eq!(
+            applied.dropped,
+            vec!["T2".to_string(), "C1".to_string()]
+        );
+        assert_eq!(applied.added, vec!["T3".to_string()]);
+        assert!(applied.modified.is_empty());
+        assert_eq!(applied.gaps, vec!["节点 T2 失败".to_string()]);
+        let active: Vec<&str> = applied
+            .plan
+            .nodes
+            .iter()
+            .map(|node| node.node_key.as_str())
+            .collect();
+        assert_eq!(
+            active,
+            vec!["T1", "T3", "T2", "C1"],
+            "有效节点在前，被废弃节点附在末尾"
+        );
+    }
+
+    #[test]
+    fn apply_revision_modifies_unfinished_node_definition() {
+        let plan = parse_plan(valid_plan(), MAX_PLAN_NODES).unwrap();
+        let mut statuses = HashMap::new();
+        statuses.insert("T1".to_string(), NodeStatus::Done);
+        statuses.insert("T2".to_string(), NodeStatus::Failed);
+        let modified = PlanNode {
+            node_key: "T2".into(),
+            title: "加 /health（修正命令）".into(),
+            kind: NodeKind::Work,
+            depends_on: vec!["T1".into()],
+            tool_hint: Some("powershell".into()),
+            acceptance: Some(Acceptance::Command {
+                command: "echo ok".into(),
+                expect_exit: 0,
+                stdout_contains: None,
+            }),
+            intent: Some(AttackIntent {
+                hypothesis: "接口缺失".into(),
+                vuln_class: "misconfig".into(),
+                verify_method: "访问 /health 返回 200".into(),
+                evidence_required: "响应".into(),
+                severity: None,
+            }),
+            asset_ids: vec![],
+        };
+        let applied = apply_revision(
+            &plan,
+            &statuses,
+            PlanRevision {
+                reason: "修正验收".into(),
+                modify: vec![modified],
+                ..Default::default()
+            },
+            MAX_PLAN_NODES,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(applied.modified, vec!["T2".to_string()]);
+        let node = applied.plan.node("T2").unwrap();
+        assert!(node.title.contains("修正命令"));
+        assert!(node.intent.is_some());
+        assert_eq!(node.tool_hint.as_deref(), Some("powershell"));
+    }
+
+    #[test]
+    fn apply_revision_rejects_invalid_changes() {
+        let plan = parse_plan(valid_plan(), MAX_PLAN_NODES).unwrap();
+        let mut statuses = HashMap::new();
+        statuses.insert("T1".to_string(), NodeStatus::Done);
+        statuses.insert("T2".to_string(), NodeStatus::Failed);
+
+        let error = apply_revision(
+            &plan,
+            &statuses,
+            PlanRevision {
+                reason: "x".into(),
+                drop: vec!["T1".into()],
+                ..Default::default()
+            },
+            MAX_PLAN_NODES,
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.message.contains("已完成节点 T1 不能废弃"), "{error}");
+
+        let error = apply_revision(
+            &plan,
+            &statuses,
+            PlanRevision {
+                reason: "x".into(),
+                drop: vec!["T2".into()],
+                ..Default::default()
+            },
+            MAX_PLAN_NODES,
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.message.contains("依赖了不存在的节点 T2"), "{error}");
+
+        let duplicate = PlanNode {
+            node_key: "T1".into(),
+            title: "重复".into(),
+            kind: NodeKind::Work,
+            depends_on: vec![],
+            tool_hint: None,
+            acceptance: ok_acceptance(),
+            intent: None,
+            asset_ids: vec![],
+        };
+        let error = apply_revision(
+            &plan,
+            &statuses,
+            PlanRevision {
+                reason: "x".into(),
+                add: vec![duplicate],
+                ..Default::default()
+            },
+            MAX_PLAN_NODES,
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.message.contains("重复"), "{error}");
+
+        let error = apply_revision(
+            &plan,
+            &statuses,
+            PlanRevision::default(),
+            MAX_PLAN_NODES,
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.message.contains("缺少 reason"), "{error}");
+
+        let error = apply_revision(
+            &plan,
+            &statuses,
+            PlanRevision {
+                reason: "没有改动".into(),
+                ..Default::default()
+            },
+            MAX_PLAN_NODES,
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.message.contains("没有任何改动"), "{error}");
+
+        let bad_anchor = PlanNode {
+            node_key: "T9".into(),
+            title: "越权锚定".into(),
+            kind: NodeKind::Work,
+            depends_on: vec![],
+            tool_hint: None,
+            acceptance: ok_acceptance(),
+            intent: None,
+            asset_ids: vec!["asset_ghost".into()],
+        };
+        let mut statuses2 = statuses.clone();
+        statuses2.insert("C1".to_string(), NodeStatus::Superseded);
+        let error = apply_revision(
+            &plan,
+            &statuses2,
+            PlanRevision {
+                reason: "x".into(),
+                drop: vec!["T2".into(), "C1".into()],
+                add: vec![bad_anchor],
+                ..Default::default()
+            },
+            MAX_PLAN_NODES,
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.message.contains("asset_ghost"), "{error}");
+    }
+
+    #[test]
+    fn goal_criteria_lists_check_nodes() {
+        let plan = parse_plan(valid_plan(), MAX_PLAN_NODES).unwrap();
+        let criteria = goal_criteria(&plan);
+        assert!(criteria[0].contains("给服务加 /health"));
+        assert!(criteria.iter().any(|item| item.contains("check 节点 C1")));
     }
 }

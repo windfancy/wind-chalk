@@ -37,10 +37,19 @@ pub async fn session_plan(
         .compactions_for_session(&session_id)
         .await
         .map_err(HttpError::from)?;
+    let revisions = match &plan {
+        Some(row) => state
+            .store
+            .list_plan_revisions(&row.id)
+            .await
+            .map_err(HttpError::from)?,
+        None => Vec::new(),
+    };
     Ok(Json(json!({
         "plan": plan,
         "evaluations": evaluations,
         "compactions": compactions,
+        "revisions": revisions,
     })))
 }
 
@@ -186,6 +195,13 @@ pub async fn build_export(
         .latest_plan_for_session(session_id)
         .await
         .map_err(|error| error.to_api())?;
+    let revisions = match &plan {
+        Some(row) => store
+            .list_plan_revisions(&row.id)
+            .await
+            .map_err(|error| error.to_api())?,
+        None => Vec::new(),
+    };
     let evidence = store
         .evidence_for_session(session_id)
         .await
@@ -198,6 +214,33 @@ pub async fn build_export(
         .compactions_for_session(session_id)
         .await
         .map_err(|error| error.to_api())?;
+    // 0.1.1：审核状态与验证历史随会话一起归档（reviews.json）。
+    let findings = store
+        .list_board_findings(session_id)
+        .await
+        .map_err(|error| error.to_api())?;
+    let reviews = store
+        .list_finding_reviews(session_id)
+        .await
+        .map_err(|error| error.to_api())?;
+    let reviews_by_id: std::collections::HashMap<&str, &wc_store::FindingReview> = reviews
+        .iter()
+        .map(|review| (review.finding_id.as_str(), review))
+        .collect();
+    let review_records: Vec<Value> = findings
+        .iter()
+        .map(|finding| {
+            let mut record = serde_json::to_value(finding).unwrap_or_else(|_| json!({}));
+            if let (Some(map), Some(review)) = (
+                record.as_object_mut(),
+                reviews_by_id.get(finding.id.as_str()),
+            ) && let Ok(Value::Object(review_map)) = serde_json::to_value(*review)
+            {
+                map.extend(review_map);
+            }
+            record
+        })
+        .collect();
     // M6：附件元数据（+ 小体积字节打包到 attachments/<sha256>）。
     let attachments = store
         .list_attachments(session_id)
@@ -273,6 +316,8 @@ pub async fn build_export(
             "plan_nodes": plan.as_ref().map(|plan| plan.nodes.len()).unwrap_or(0),
             "attachments": attachments.len(),
             "attachment_files": attachment_files.len(),
+            "findings": findings.len(),
+            "finding_reviews": reviews.len(),
         },
         "files": [
             "manifest.json",
@@ -281,7 +326,8 @@ pub async fn build_export(
             "plan.json",
             "channel.jsonl",
             "evaluations.json",
-            "attachments.json"
+            "attachments.json",
+            "reviews.json"
         ],
     });
 
@@ -296,11 +342,13 @@ pub async fn build_export(
                 "evaluations": evaluations,
                 "compactions": compactions,
                 "evidence": evidence,
+                "revisions": revisions,
             })),
         ),
         ("channel.jsonl", channel_jsonl.into_bytes()),
         ("evaluations.json", pretty(&json!(evaluations))),
         ("attachments.json", pretty(&json!(attachments))),
+        ("reviews.json", pretty(&json!(review_records))),
     ];
     for (name, bytes) in &attachment_files {
         files.push((name.as_str(), bytes.clone()));
@@ -465,6 +513,7 @@ pub async fn import_export(
             "plan.json".to_string(),
             "evaluations.json".to_string(),
             "attachments.json".to_string(),
+            "reviews.json".to_string(),
             "runs".to_string(),
         ],
     })

@@ -283,3 +283,45 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     }
     files
 }
+
+#[test]
+fn frontend_never_injects_html_strings() {
+    // 前端只用 createElement / textContent 建 DOM（dom.js 公共层）；禁止 HTML 字符串注入，
+    // 既保证模型输出天然免疫 XSS，也避免 CSP 下被绕过。
+    let js_dir = repo_root().join("web").join("js");
+    let needles = [
+        ".innerHTML",
+        ".outerHTML",
+        "insertAdjacentHTML(",
+        "document.write(",
+    ];
+    let mut offenders = Vec::new();
+    for path in walk(&js_dir) {
+        if path.extension().and_then(|ext| ext.to_str()) != Some("js") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap_or_default();
+        for needle in needles {
+            if source.contains(needle) {
+                offenders.push(format!("{}: {needle}", path.display()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "前端出现 HTML 字符串注入用法（请用 dom.js / textContent）: {offenders:#?}"
+    );
+}
+
+#[test]
+fn frontend_dom_layer_and_route_table_exist() {
+    let js_dir = repo_root().join("web").join("js");
+    assert!(
+        js_dir.join("dom.js").is_file(),
+        "缺少公共 DOM 层 web/js/dom.js"
+    );
+    assert!(
+        js_dir.join("routes.js").is_file(),
+        "缺少集中路由表 web/js/routes.js"
+    );
+}

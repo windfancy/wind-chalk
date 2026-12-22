@@ -374,7 +374,10 @@ impl Gate {
         }
         // 1.5 目标范围（target scope）：范围外目标先于会话授权/逐工具放行，避免被 AllowSession 绕过
         if !self.config.target_scope.is_empty() {
-            let outside = self.config.target_scope.out_of_scope_for_tool(tool, args);
+            let outside = self
+                .config
+                .target_scope
+                .out_of_scope_endpoints_for_tool(tool, args);
             if !outside.is_empty() {
                 let list = outside.join(", ");
                 return match self.config.target_scope_mode {

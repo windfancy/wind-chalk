@@ -87,6 +87,14 @@ pub struct SavePlan {
     pub revision: i64,
     pub status: String,
     pub analysis: Option<String>,
+    /// 规划时冻结的授权范围快照（JSON：`{entries, mode}`）。
+    pub scope_snapshot_json: Option<String>,
+    /// goal 级状态：`pending` / `met` / `unmet`。
+    pub goal_status: Option<String>,
+    /// 已执行的增量重规划轮数。
+    pub loop_count: i64,
+    /// goal 级验收判据快照（JSON 字符串数组）。
+    pub goal_criteria_json: Option<String>,
     pub nodes: Vec<SavePlanNode>,
 }
 
@@ -100,6 +108,13 @@ pub struct SavePlanNode {
     pub depends_on: Vec<String>,
     pub tool_hint: Option<String>,
     pub acceptance_json: Option<String>,
+    /// 攻击意图（JSON：`AttackIntent`）；通用工程节点为 `None`。
+    pub intent_json: Option<String>,
+    /// 锚定资产 id 列表。
+    pub asset_ids: Vec<String>,
+    /// 节点验收判定（JSON：`Verdict`）。
+    pub verdict_json: Option<String>,
+    pub attempts: i64,
     pub position: i64,
 }
 
@@ -111,6 +126,10 @@ pub struct SavedPlan {
     pub revision: i64,
     pub status: String,
     pub analysis: Option<String>,
+    pub scope_snapshot_json: Option<String>,
+    pub goal_status: Option<String>,
+    pub loop_count: i64,
+    pub goal_criteria_json: Option<String>,
     pub nodes: Vec<SavedPlanNode>,
 }
 
@@ -124,8 +143,22 @@ pub struct SavedPlanNode {
     pub depends_on: Vec<String>,
     pub tool_hint: Option<String>,
     pub acceptance_json: Option<String>,
+    pub intent_json: Option<String>,
+    pub asset_ids: Vec<String>,
+    pub verdict_json: Option<String>,
     pub attempts: i64,
     pub position: i64,
+}
+
+/// 待落库的计划修订记录（`plan_revisions`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavePlanRevision {
+    pub plan_id: String,
+    pub revision: i64,
+    pub loop_count: i64,
+    pub reason: String,
+    pub gaps: Vec<String>,
+    pub changes_json: Option<String>,
 }
 
 /// 待落盘的证据。
@@ -261,6 +294,21 @@ pub trait AgentStore: Send + Sync + 'static {
         status: &str,
         revision: i64,
     ) -> Result<(), AgentError>;
+
+    /// 更新 goal 级状态与重规划轮数（默认 no-op；SQLite 实现落 `plans.goal_status/loop_count`）。
+    async fn set_plan_goal(
+        &self,
+        _plan_id: &str,
+        _goal_status: &str,
+        _loop_count: i64,
+    ) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    /// 追加一条计划修订记录（默认 no-op；SQLite 实现落 `plan_revisions`）。
+    async fn add_plan_revision(&self, _revision: SavePlanRevision) -> Result<(), AgentError> {
+        Ok(())
+    }
 
     /// 更新节点状态（可选写 verdict 与 attempts）。
     async fn set_node_status(

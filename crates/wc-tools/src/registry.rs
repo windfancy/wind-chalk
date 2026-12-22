@@ -167,6 +167,9 @@ impl ToolRegistry {
         registry.register(Arc::new(tools::LsTool));
         registry.register(Arc::new(tools::BashTool));
         registry.register(Arc::new(tools::PowerShellTool));
+        for tool in crate::sec_tools::all_tools() {
+            registry.register(tool);
+        }
         registry
     }
 

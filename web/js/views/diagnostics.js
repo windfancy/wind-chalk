@@ -88,16 +88,47 @@ export function mountDiagnostics(root) {
   }, 2000);
   reloadLogs.addEventListener("click", loadLogs);
 
+  function node(value) {
+    const element = document.createElement("pre");
+    element.textContent = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+    return element;
+  }
+
   function pre(body, value) {
-    const node = document.createElement("pre");
-    node.textContent = typeof value === "string" ? value : JSON.stringify(value, null, 2);
     body.textContent = "";
-    body.append(node);
+    body.append(node(value));
+  }
+
+  function renderHealthIssues(health) {
+    healthBody.textContent = "";
+    const issues = Array.isArray(health.config_issues) ? health.config_issues : [];
+    const box = document.createElement("div");
+    box.className = "rule-list";
+    if (issues.length === 0) {
+      const ok = document.createElement("div");
+      ok.className = "hint";
+      ok.textContent = "配置体检通过：规则 JSON、目标范围、角色绑定与压缩阈值均无问题";
+      box.append(ok);
+    } else {
+      for (const issue of issues) {
+        const row = document.createElement("div");
+        row.className = "rule-row";
+        const badge = document.createElement("span");
+        badge.className = `badge ${issue.level === "error" ? "failed" : "running"}`;
+        badge.textContent = issue.level ?? "warning";
+        const detail = document.createElement("div");
+        detail.className = "rule-detail";
+        detail.textContent = `${issue.key}: ${issue.message}`;
+        row.append(badge, detail);
+        box.append(row);
+      }
+    }
+    healthBody.append(box, node(health));
   }
 
   async function load() {
     try {
-      pre(healthBody, await api.health());
+      renderHealthIssues(await api.health());
     } catch (error) {
       healthBody.textContent = error.message;
     }

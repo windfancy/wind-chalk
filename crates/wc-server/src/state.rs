@@ -45,6 +45,8 @@ pub struct AppState {
     pub approvals: Arc<crate::approvals::ApprovalRegistry>,
     /// 会话 → 审批门（会话级授权在同一个门里，随会话结束清除）。
     pub gates: std::sync::Mutex<std::collections::HashMap<String, (String, Arc<wc_tools::Gate>)>>,
+    /// 工具调用共享令牌桶限速器（tools.rate_limit_per_minute）。
+    pub rate_limiter: Arc<wc_tools::RateLimiter>,
     /// 子代理运行时（并发槽位 + 等待者）。
     pub subagents: Arc<crate::subagents::SubagentRuntime>,
     /// 一次性 setup token（需登录且尚无账户时存在）。
@@ -102,6 +104,7 @@ impl AppState {
             web_dir,
             approvals: Arc::new(crate::approvals::ApprovalRegistry::new()),
             gates: std::sync::Mutex::new(std::collections::HashMap::new()),
+            rate_limiter: Arc::new(wc_tools::RateLimiter::new()),
             subagents: Arc::new(crate::subagents::SubagentRuntime::new()),
             setup_token,
             login_limiter: crate::auth::LoginLimiter::default(),

@@ -318,6 +318,65 @@ pub fn run(common: &Common) -> anyhow::Result<Report> {
         Err(error) => report.push("project_trust", Status::Warn, error.to_string()),
     }
 
+    // 9.5) 运行时配置体检（0.2.0）：坏规则 / 非法范围 / 悬空绑定 / 关键角色缺失
+    match wc_store::Db::open(&paths.db_file) {
+        Ok(db) => {
+            let _ = db.run_sync(wc_store::migrations::apply);
+            let store = wc_store::SqliteStore::new(db);
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => {
+                    let issues = runtime.block_on(async {
+                        let snapshot = store.settings_snapshot().await.unwrap_or_default();
+                        let settings: std::collections::HashMap<String, serde_json::Value> =
+                            snapshot
+                                .into_iter()
+                                .map(|(key, value, _)| (key, value))
+                                .collect();
+                        let profiles = store.list_profiles().await.unwrap_or_default();
+                        let bindings = store.list_role_bindings().await.unwrap_or_default();
+                        let active = store.active_profile_name().await.ok().flatten();
+                        wc_server::config_check::config_issues(
+                            &settings,
+                            &profiles,
+                            &bindings,
+                            active.as_deref(),
+                        )
+                    });
+                    if issues.is_empty() {
+                        report.push(
+                            "config_issues",
+                            Status::Pass,
+                            "运行时配置无异常".to_string(),
+                        );
+                    } else {
+                        let detail = issues
+                            .iter()
+                            .map(|issue| {
+                                format!(
+                                    "[{}] {}: {}",
+                                    issue["level"].as_str().unwrap_or("warning"),
+                                    issue["key"].as_str().unwrap_or("?"),
+                                    issue["message"].as_str().unwrap_or("")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        report.push("config_issues", Status::Warn, detail);
+                    }
+                }
+                Err(error) => report.push(
+                    "config_issues",
+                    Status::Warn,
+                    format!("创建运行时失败: {error}"),
+                ),
+            }
+        }
+        Err(error) => report.push("config_issues", Status::Warn, error.to_string()),
+    }
+
     Ok(report)
 }
 

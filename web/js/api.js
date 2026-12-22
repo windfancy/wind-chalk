@@ -140,6 +140,14 @@ export const api = {
   },
   settings: () => request("GET", "/api/settings"),
   putSettings: (patch) => request("PUT", "/api/settings", { patch }),
+  exportSettings: () => request("GET", "/api/settings/export"),
+  importSettings: (settings, mode = "merge") =>
+    request("POST", "/api/settings/import", { settings, mode }),
+  resetSettings: (keys) =>
+    request("POST", "/api/settings/reset", keys && keys.length ? { keys } : {}),
+  settingsPresets: () => request("GET", "/api/settings/presets"),
+  applyPreset: (id, dryRun = false) =>
+    request("POST", `/api/settings/presets/${encodeURIComponent(id)}/apply`, { dry_run: dryRun }),
   setup: (body) => request("POST", "/api/setup", body),
   login: (body) => request("POST", "/api/auth/login", body),
   logout: () => request("POST", "/api/auth/logout", {}),
@@ -161,6 +169,17 @@ export const api = {
   rememberMemory: (body) => request("POST", "/api/memory", body),
   relateMemory: (body) => request("POST", "/api/memory/relate", body),
   memoryGraph: () => request("GET", "/api/memory/graph"),
+  bulkMemory: (ids, action) => request("POST", "/api/memory/bulk", { ids, action }),
+  memoryRecalls: (params = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== null && value !== "") {
+        query.set(key, String(value));
+      }
+    }
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request("GET", `/api/memory/recalls${suffix}`);
+  },
   editMemory: (id, body) => request("PATCH", `/api/memory/${encodeURIComponent(id)}`, body),
   deleteMemory: (id) => request("DELETE", `/api/memory/${encodeURIComponent(id)}`),
   acceptMemory: (id) => request("POST", `/api/memory/${encodeURIComponent(id)}/accept`, {}),

@@ -29,15 +29,16 @@ export function mountSecurity(root) {
       hint: "高于风险上限的工具调用、或命中审批规则的调用会挂起等人工批准；逐工具策略在「工具」页卡片设置；硬拒规则命中直接拒绝（不进审批）。",
       prefixes: [
         "tools.allow_risk",
-        "tools.approval_timeout",
+        "tools.approval_timeout_seconds",
         "tools.turbo",
-        "tools.target_scope",
-        "tools.target_scope_mode",
       ],
     },
   ]);
 
-  // 2) 规则列表：审批规则 + 硬拒规则
+  // 2) 目标范围（结构化列表编辑器 + 命中策略）
+  mountTargetScopeCard(container);
+
+  // 3) 规则列表：审批规则 + 硬拒规则
   mountApprovalHistoryCard(container);
   mountRulesCard(container, {
     key: "tools.approval_rules",
@@ -52,7 +53,7 @@ export function mountSecurity(root) {
     idPrefix: "deny",
   });
 
-  // 3) 循环检测与升级
+  // 4) 循环检测与升级
   renderSettingsSections(container, [
     {
       title: "循环检测与升级",
@@ -225,6 +226,156 @@ function mountRulesCard(container, options) {
   });
 
   loadRules();
+}
+
+const SCOPE_METHODS = new Set(["get", "head", "post", "put", "patch", "delete", "options"]);
+
+/// 给范围条目显示可读类型标签（与后端 TargetScope 解析口径一致）。
+function scopeEntryKind(value) {
+  let text = value.trim();
+  const colon = text.indexOf(":");
+  if (colon > 0 && colon < text.length - 1) {
+    const head = text.slice(0, colon).toLowerCase();
+    if (head.split(",").every((part) => SCOPE_METHODS.has(part))) {
+      text = text.slice(colon + 1).trim();
+    }
+  }
+  const lower = text.toLowerCase();
+  if (lower === "*") return "任意";
+  if (/^[a-z]+:\/\//.test(lower)) return "URL 规则";
+  if (/^\d+\.\d+\.\d+\.\d+\/\d+(:\d+)?$/.test(lower)) return "CIDR";
+  if (lower.startsWith("*.")) return "通配域名";
+  if (/(:\d+|\/)/.test(text)) return "端口/路径";
+  return "域名";
+}
+
+/// 目标范围限制（tools.target_scope）：列表式编辑器（点选/输入条目，不用手写 JSON）。
+function mountTargetScopeCard(container) {
+  const card = el("section", "card");
+  card.append(el("h3", null, "目标范围限制（tools.target_scope）"));
+  card.append(
+    el(
+      "p",
+      "hint",
+      "只对能识别出 URL / host 的参数生效。条目格式：域名（example.com）、通配（*.example.com）、IPv4 CIDR（10.0.0.0/8）、带端口/路径（example.com:8080、example.com/api/*）、URL（https://example.com:8443/api）、方法前缀（GET,POST:https://example.com/api）、*（任意）。列表为空 = 不限制。",
+    ),
+  );
+
+  const list = el("div", "rule-list");
+  const notice = el("div");
+
+  // 命中范围外的处理策略
+  const modeRow = el("div", "form-actions");
+  const modeLabel = el("label", "field");
+  const modeCaption = el("span", null, "范围外命中时");
+  const modeSelect = document.createElement("select");
+  for (const [value, text] of [
+    ["approval", "approval：挂起等人工审批"],
+    ["deny", "deny：直接拒绝"],
+  ]) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = text;
+    modeSelect.append(option);
+  }
+  modeLabel.append(modeCaption, modeSelect);
+  modeRow.append(modeLabel);
+  card.append(modeRow, list, notice);
+  container.append(card);
+
+  let entries = [];
+
+  function renderEntries() {
+    list.textContent = "";
+    if (entries.length === 0) {
+      list.append(el("div", "hint", "当前不限制目标范围（任意目标都可访问）"));
+      return;
+    }
+    entries.forEach((value, index) => {
+      const row = el("div", "rule-row");
+      const kind = scopeEntryKind(value);
+      const main = el("div", "rule-main");
+      const head = el("div", "rule-head");
+      head.append(el("strong", null, value), el("span", "badge", kind));
+      main.append(head);
+      const remove = el("button", "danger", "移除");
+      remove.type = "button";
+      remove.addEventListener("click", () => {
+        entries = entries.filter((_, i) => i !== index);
+        void saveEntries(`已移除条目 ${value}`);
+      });
+      row.append(main, remove);
+      list.append(row);
+    });
+  }
+
+  async function saveEntries(okText) {
+    try {
+      await api.putSettings({ "tools.target_scope": JSON.stringify(entries) });
+      renderEntries();
+      showNotice(notice, "ok", `${okText}（共 ${entries.length} 条）`);
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  }
+
+  async function saveMode() {
+    try {
+      await api.putSettings({ "tools.target_scope_mode": modeSelect.value });
+      showNotice(notice, "ok", `已保存范围外策略：${modeSelect.value}`);
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  }
+  modeSelect.addEventListener("change", saveMode);
+
+  // 添加条目
+  const form = el("form", "form-actions");
+  const input = document.createElement("input");
+  input.type = "text";
+  input.placeholder = "example.com / *.example.com / 10.0.0.0/8 / https://example.com:8443/api / GET,POST:example.com";
+  const add = el("button", "primary", "＋ 添加条目");
+  add.type = "submit";
+  form.append(input, add);
+  card.append(form);
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const next = input.value.trim();
+    if (!next) {
+      showNotice(notice, "bad", "请填写要加入范围的域名 / CIDR / URL / 端口 / 路径 / *");
+      return;
+    }
+    if (entries.includes(next)) {
+      showNotice(notice, "bad", `条目已存在：${next}`);
+      return;
+    }
+    entries = [...entries, next];
+    input.value = "";
+    await saveEntries(`已添加条目 ${next}`);
+  });
+
+  async function load() {
+    try {
+      const payload = await api.settings();
+      const items = payload.items ?? [];
+      const scope = items.find((item) => item.key === "tools.target_scope");
+      const mode = items.find((item) => item.key === "tools.target_scope_mode");
+      try {
+        const parsed = JSON.parse(scope?.value || "[]");
+        entries = Array.isArray(parsed) ? parsed.map((item) => String(item)) : [];
+      } catch {
+        entries = [];
+        showNotice(notice, "bad", "tools.target_scope 当前不是合法 JSON 数组，请先修正或清空");
+      }
+      modeSelect.value = mode?.value || "approval";
+      renderEntries();
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  }
+
+  load();
 }
 
 function mountApprovalHistoryCard(container) {

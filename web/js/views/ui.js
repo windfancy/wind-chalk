@@ -1,17 +1,9 @@
-/* 前端小工具：建元素 + 统一页面标题 + 外观/路径选择辅助。 */
+/* 前端小工具：统一页面标题 + 外观/路径选择辅助。基础建元素在 ../dom.js，这里兼容再导出。 */
 
 import { api } from "../api.js";
+import { el } from "../dom.js";
 
-export function el(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) {
-    node.className = className;
-  }
-  if (text !== undefined && text !== null) {
-    node.textContent = String(text);
-  }
-  return node;
-}
+export { el };
 
 /// 页面标题区：`<h2>` + 副标题。返回标题块元素。
 export function pageHeader(title, subtitle) {
