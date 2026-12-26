@@ -131,6 +131,49 @@ impl CliTool {
                 argv.push(token.clone());
             }
         }
+        // 可选 flag：schema 里带 `x-flag` 的参数未出现在 args 模板中时按值条件追加。
+        if let Some(properties) = self
+            .spec
+            .params
+            .as_ref()
+            .and_then(|params| params.get("properties"))
+            .and_then(Value::as_object)
+        {
+            for (key, schema) in properties {
+                let Some(flag) = schema.get("x-flag").and_then(Value::as_str) else {
+                    continue;
+                };
+                // 模板里已显式写了这个 flag 或占位符时交给模板处理，避免重复。
+                let template_covers = self.spec.args.iter().any(|token| {
+                    token == flag || placeholder_field(token) == Some(key.as_str())
+                });
+                if template_covers {
+                    continue;
+                }
+                let Some(value) = args.get(key) else {
+                    continue;
+                };
+                let is_bool = schema.get("type").and_then(Value::as_str) == Some("boolean");
+                if is_bool {
+                    if value.as_bool() == Some(true) {
+                        argv.push(flag.to_string());
+                    }
+                    continue;
+                }
+                match value {
+                    Value::Null => {}
+                    Value::String(text) if text.is_empty() => {}
+                    Value::Bool(false) => {}
+                    other => {
+                        argv.push(flag.to_string());
+                        argv.push(match other {
+                            Value::String(text) => text.clone(),
+                            other => other.to_string(),
+                        });
+                    }
+                }
+            }
+        }
         Ok(argv)
     }
 }

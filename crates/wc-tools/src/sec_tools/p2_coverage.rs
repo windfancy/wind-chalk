@@ -19,7 +19,9 @@ impl Tool for CoverageReportTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "coverage_report".into(),
-            description: "统计授权范围内资产与端点的测试覆盖度（有事实/流量/证据者为已测），列出未覆盖资产。".into(),
+            description:
+                "统计授权范围内资产与端点的测试覆盖度（有事实/流量/证据者为已测），列出未覆盖资产。"
+                    .into(),
             parameters: schema(json!({}), &[]),
         }
     }

@@ -1,11 +1,11 @@
-//! 工具输出截断（沿用 wind-pi `tools/truncate.rs` 的口径：2000 行 / 50 KiB）。
+//! 工具输出截断（1200 行 / 16 KiB；原文仍落证据库，可按证据 id 回读）。
 //!
-//! 超限时保留「头 + 尾」并插入一行说明，让模型知道被截断了、该用 `read` 分段看。
+//! 超限时保留「头 + 尾」并插入一行说明，让模型知道被截断了、该用 `read` 或证据回读分段看。
 
 /// 单次进 transcript 的最大行数。
-pub const DEFAULT_MAX_LINES: usize = 2000;
+pub const DEFAULT_MAX_LINES: usize = 1200;
 /// 单次进 transcript 的最大字节数。
-pub const DEFAULT_MAX_BYTES: usize = 50 * 1024;
+pub const DEFAULT_MAX_BYTES: usize = 16 * 1024;
 
 /// 截断结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +103,7 @@ mod tests {
         assert!(!result.text.contains("line 2500"), "中间应被裁掉");
         assert!(result.text.contains("已截断"));
         assert!(
-            result.text.lines().count() < 2100,
+            result.text.lines().count() < 1300,
             "截断后行数 {}",
             result.text.lines().count()
         );

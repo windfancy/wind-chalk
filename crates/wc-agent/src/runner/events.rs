@@ -44,7 +44,11 @@ pub(super) async fn record_call(spec: &RunSpec, stats: &CallStats, turn: Option<
         "run_manager",
         stats.to_event_payload(turn),
     );
-    let priced = wc_llm::catalog::estimate_cost(&stats.model, &stats.usage);
+    let priced = wc_llm::catalog::estimate_cost_with_pricing(
+        &stats.model,
+        &stats.usage,
+        stats.pricing.as_ref(),
+    );
     let entry = UsageEntry {
         session_id: Some(spec.session_id.clone()),
         run_id: Some(spec.run_id.clone()),
@@ -53,8 +57,9 @@ pub(super) async fn record_call(spec: &RunSpec, stats: &CallStats, turn: Option<
         input_tokens: stats.usage.input as i64,
         output_tokens: stats.usage.output as i64,
         cache_read_tokens: stats.usage.cache_read as i64,
-        cost_usd: priced.map(|(cost, _)| cost),
-        price_version: priced.map(|(_, version)| version.to_string()),
+        cache_creation_tokens: stats.usage.cache_creation as i64,
+        cost_usd: priced.as_ref().map(|(cost, _)| *cost),
+        price_version: priced.as_ref().map(|(_, version)| version.clone()),
         status: if stats.degraded() { "fallback" } else { "ok" }.to_string(),
         is_local: stats.is_local,
     };

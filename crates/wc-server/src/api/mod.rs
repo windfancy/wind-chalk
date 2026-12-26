@@ -37,6 +37,12 @@ pub struct CreateSessionBody {
     pub title: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
+    /// 绑定已登记的工作空间（优先于 cwd；cwd 将被设为工作空间根目录）。
+    #[serde(default)]
+    pub workspace_id: Option<i64>,
+    /// 初始绑定的资产组（授权该会话使用组内资产；可留空，之后在会话界面绑定）。
+    #[serde(default)]
+    pub asset_group_ids: Option<Vec<String>>,
 }
 
 /// `PATCH /api/sessions/{id}`
@@ -447,7 +453,7 @@ async fn executor_provider_for(
 
 /// 启动一次运行（登记 + 后台任务）。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_run(
+pub(crate) async fn spawn_run(
     state: &Arc<AppState>,
     session_id: &str,
     run_id: &str,
@@ -473,6 +479,12 @@ pub(crate) fn spawn_run(
     let subagent_timeout_secs = subagent_ctx.as_ref().and_then(|ctx| ctx.timeout_seconds);
     let mut subagent_completion = subagent_ctx.as_mut().and_then(|ctx| ctx.completion.take());
     let is_subagent = subagent_id.is_some();
+    // 子代理产物与父会话共享根会话产物目录（sessions/<root_session_id>/），父级验收才能看到。
+    let output_session_id = if is_subagent {
+        subagent_root.clone()
+    } else {
+        session_owned.clone()
+    };
     let notify_subagent_id = subagent_id.clone();
     let notify_subagent_root = subagent_root.clone();
     runtime.set_run_context(Some(&run_owned), subagent_id.as_deref());
@@ -497,7 +509,7 @@ pub(crate) fn spawn_run(
         None => provider,
     };
     let token = CancellationToken::new();
-    if !state.runs.register(session_id, token.clone()) {
+    if !state.runs.register(session_id, &run_owned, token.clone()) {
         tracing::warn!(session = %session_id, "该会话已有活动运行，无法登记新运行");
         if let Some(tx) = subagent_completion.take() {
             let _ = tx.send(crate::subagents::RunCompletion {
@@ -509,13 +521,15 @@ pub(crate) fn spawn_run(
         }
         let state_clone = state.clone();
         let session_for_task = session_owned.clone();
+        let run_for_fail = run_owned.clone();
         tokio::spawn(async move {
             let _ = state_clone
                 .store
-                .set_run_status(&run_owned, "failed", Some("会话已有活动运行"))
+                .set_run_status(&run_for_fail, "failed", Some("会话已有活动运行"))
                 .await;
             let _ = state_clone.writer.flush().await;
-            state_clone.runs.finish(&session_for_task);
+            // register 失败不得清理仍活跃的旧 run 的令牌（按失败 run_id 匹配，不会误删）
+            state_clone.runs.finish(&session_for_task, &run_for_fail);
         });
         return;
     }
@@ -530,14 +544,14 @@ pub(crate) fn spawn_run(
     for cli_tool in
         crate::cli_tools::load_active(&state.paths, workdir.is_dir().then_some(workdir.as_path()))
     {
-        registry.register(Arc::new(cli_tool));
+        registry.register_deferred(Arc::new(cli_tool));
     }
     // 自定义工具：HTTP / 脚本（custom-tools.json；项目级走信任门）+ 风险档照常过上限/审批
     for custom_tool in crate::custom_tools::load_active(
         &state.paths,
         workdir.is_dir().then_some(workdir.as_path()),
     ) {
-        registry.register(custom_tool);
+        registry.register_deferred(custom_tool);
     }
     let tools = Arc::new(registry);
     let agent_store = Arc::new(SqliteAgentStore::new(
@@ -568,11 +582,20 @@ pub(crate) fn spawn_run(
                 .unwrap_or("[]")
                 .to_string()
         });
+    let gate = gate_for(
+        state,
+        session_id,
+        &settings,
+        session_target_scope.as_deref(),
+    );
+    // 数据类工具统一挂根会话（0.3.3）：子代理的资产 / 事实 / 发现 / 流量必须写进根会话探索图，
+    // 否则 planner、覆盖度与父执行器看不到子代理情报（子会话只承载自己的消息与运行记录）。
     spec.env = Some(Arc::new(crate::tool_env::ServerToolEnv::new(
         state.clone(),
-        session_owned.clone(),
+        subagent_root.clone(),
         settings.clone(),
         effective_scope_text,
+        gate.target_scope_handle(),
         state.rate_limiter.clone(),
     )));
     spec.roles = Some(runtime.clone());
@@ -595,10 +618,6 @@ pub(crate) fn spawn_run(
         );
         (minutes > 0).then(|| std::time::Duration::from_secs(minutes as u64 * 60))
     };
-    spec.judge_send_evidence_body = wc_core::settings::bool_or(
-        settings.get("judge.send_evidence_body"),
-        "judge.send_evidence_body",
-    );
     spec.tool_timeout = std::time::Duration::from_secs(
         wc_core::settings::int_or(
             settings.get("limits.tool_timeout_seconds"),
@@ -613,15 +632,12 @@ pub(crate) fn spawn_run(
     spec.board_tools = true;
     spec.resume_plan_id = resume_plan_id;
     // ---- M4：审批门、预算、循环检测、输出边界、工具证据 ----
-    spec.gate = Some(gate_for(
-        state,
-        session_id,
-        &settings,
-        session_target_scope.as_deref(),
-    ));
+    spec.gate = Some(gate);
     spec.approvals = Some(Arc::new(crate::notify::NotifyingApprovalHandler::new(
         state.approvals.clone(),
         state.clone(),
+        runtime.clone(),
+        settings.clone(),
         session_id.to_string(),
         run_owned.clone(),
     )) as Arc<dyn wc_tools::ApprovalHandler>);
@@ -644,6 +660,8 @@ pub(crate) fn spawn_run(
             .and_then(|value| value.as_str())
             .unwrap_or("[]"),
     );
+    // 内部工具/元工具也受 tools.disabled 约束（不经注册表，需 runner 侧同步检查）
+    spec.disabled_tools = disabled_tools.clone();
     // CLI-tool 使用说明（可执行文件路径 / argv 模板 / 参数 schema）注入执行器与规划器上下文：
     // 执行器能直接看到已启用 CLI-tool 的路径与用法，不用猜路径或自己拼命令。
     let (cli_entries, cli_warnings) = crate::cli_tools::list(&state.paths, workdir_cwd.as_deref());
@@ -710,12 +728,33 @@ pub(crate) fn spawn_run(
         settings.get("memory.rejected_ttl_days"),
         "memory.rejected_ttl_days",
     );
+    let mut group_ids = state
+        .store
+        .list_session_asset_group_ids(&spec.root_session_id)
+        .await
+        .unwrap_or_default();
+    group_ids.sort();
+    let scope_key = group_ids.join("|");
+    let scope_isolated = wc_core::settings::bool_or(
+        settings.get("memory.scope_isolated_recall"),
+        "memory.scope_isolated_recall",
+    );
+    let auto_extract =
+        wc_core::settings::bool_or(settings.get("memory.auto_extract"), "memory.auto_extract");
     spec.memory = Some(Arc::new(
         crate::memory::SqliteMemoryStore::new(state.store.clone())
-            .with_rejected_ttl_days(rejected_ttl_days),
+            .with_rejected_ttl_days(rejected_ttl_days)
+            .with_scope(scope_key.clone(), scope_isolated),
     ) as Arc<dyn wc_agent::MemoryStore>);
     spec.memory_enabled = memory_enabled;
-    spec.memory_extract = memory_enabled;
+    spec.memory_extract = memory_enabled && auto_extract;
+    spec.memory_scope_key = scope_key;
+    spec.memory_scope_isolated = scope_isolated;
+    spec.memory_planner_experience_tokens = wc_core::settings::int_or(
+        settings.get("memory.planner_experience_tokens"),
+        "memory.planner_experience_tokens",
+    )
+    .clamp(0, 4_000) as usize;
     let recall_setting = wc_core::settings::int_or(
         settings.get("memory.recall_max_tokens"),
         "memory.recall_max_tokens",
@@ -793,18 +832,25 @@ pub(crate) fn spawn_run(
         "prompts.templates_enabled",
     );
     let cwd = workdir_cwd.clone();
-    spec.prompt_resources = crate::prompts::load_active(
+    let mut prompt_resources = crate::prompts::list_all(
         &state.paths,
         cwd.as_deref(),
         skills_enabled,
         templates_enabled,
-    )
-    .into_iter()
-    .map(|resource| wc_agent::PromptResource {
+    );
+    let resource_states = state.store.list_resource_states().await.unwrap_or_default();
+    crate::prompts::apply_enabled_states(&mut prompt_resources, &resource_states);
+    spec.prompt_resources = prompt_resources
+        .into_iter()
+        .filter(|resource| resource.active)
+        .map(|resource| wc_agent::PromptResource {
         name: resource.name,
         kind: resource.kind,
         description: resource.description,
         body: resource.body,
+        intents: resource.intents,
+        stages: resource.stages,
+        tool_chain: resource.tool_chain,
     })
     .collect();
     spec.prompt_recall_max_chars = wc_core::settings::int_or(
@@ -815,15 +861,16 @@ pub(crate) fn spawn_run(
     spec.max_plan_nodes =
         wc_core::settings::int_or(settings.get("planning.max_nodes"), "planning.max_nodes")
             .clamp(2, 20) as usize;
-    spec.max_plan_loops = wc_core::settings::int_or(
-        settings.get("planning.max_loops"),
-        "planning.max_loops",
+    spec.history_limit = wc_core::settings::int_or(
+        settings.get("context.history_messages"),
+        "context.history_messages",
     )
-    .clamp(0, 10) as u32;
-    spec.goal_eval_enabled = wc_core::settings::bool_or(
-        settings.get("planning.goal_eval_enabled"),
-        "planning.goal_eval_enabled",
-    );
+    .clamp(20, 200) as usize;
+    spec.digest_input_chars = wc_core::settings::int_or(
+        settings.get("memory.digest_input_chars"),
+        "memory.digest_input_chars",
+    )
+    .clamp(1_000, 500_000) as usize;
     spec.keep_recent_tool_results = wc_core::settings::int_or(
         settings.get("context.keep_recent_tool_results"),
         "context.keep_recent_tool_results",
@@ -899,7 +946,7 @@ pub(crate) fn spawn_run(
                         risk: Some(tool.risk().as_str().to_string()),
                         source: Some("mcp".to_string()),
                     });
-                registry.register(tool);
+                registry.register_deferred(tool);
             }
             spec.tools = Arc::new(registry);
         }
@@ -912,12 +959,33 @@ pub(crate) fn spawn_run(
             spec.tools = Arc::new(registry);
         }
         spec.prompt_warnings.extend(mcp_warnings);
+        // 会话产物目录：<工作空间>/sessions/<YYYYMMDD-HHMMSS>（按根会话创建时间；子代理共享根会话目录）。
+        match crate::workspaces::session_output_dir(&state_clone.store, &output_session_id).await {
+            Some(dir) => match crate::workspaces::ensure_output_dirs(&dir) {
+                Ok(dir) => spec.output_dir = Some(dir),
+                Err(error) => spec.prompt_warnings.push(error),
+            },
+            None => spec
+                .prompt_warnings
+                .push("无法解析会话产物目录（工作空间/工作目录不可用）".to_string()),
+        }
         tracing::info!(
             session = %session_owned,
             run = %run_owned,
             "运行开始"
         );
         let outcome = wc_agent::execute(spec).await;
+        // 根运行结束后，级联取消其会话树下仍残留的子代理运行。
+        crate::api::cancel_descendant_subagents(&state_clone, &session_owned).await;
+        // 收尾清理该 run 的内存审批/提问挂起项，避免取消/超时后残留假 pending。
+        state_clone
+            .approvals
+            .cancel_for_session(&session_owned, Some(&run_owned));
+        state_clone.questions.cancel_for_session(&session_owned);
+        let _ = state_clone
+            .store
+            .cancel_pending_questions(&session_owned)
+            .await;
         if let Some(tx) = completion_sink {
             let _ = tx.send(crate::subagents::RunCompletion {
                 status: outcome.status.to_string(),
@@ -949,6 +1017,8 @@ pub(crate) fn spawn_run(
             let event = match status_text.as_str() {
                 "failed" => "run.failed",
                 "cancelled" => "run.cancelled",
+                "paused" => "run.paused",
+                "budget_exhausted" => "run.budget_exhausted",
                 _ => "run.completed",
             };
             crate::notify::dispatch_async(
@@ -975,21 +1045,23 @@ pub(crate) fn spawn_run(
             tokens = outcome.tokens,
             "运行结束"
         );
-        state_clone.runs.finish(&session_owned);
+        state_clone.runs.finish(&session_owned, &run_owned);
     });
 }
 
 // ---------------------------------------------------------------- 鉴权信息
 
 fn profile_store_error(error: wc_store::StoreError) -> HttpError {
-    let text = error.to_string();
-    if text.contains("同名 profile") {
-        return validation(vec![FieldProblem::new("name", text)]);
+    match &error {
+        wc_store::StoreError::Invalid(message) if message.contains("同名 profile") => {
+            validation(vec![FieldProblem::new("name", message.clone())])
+        }
+        wc_store::StoreError::SessionNotFound(message) if message.starts_with("profile ") => {
+            HttpError(ApiError::new(ErrorCode::NotFound, message.clone()))
+        }
+        wc_store::StoreError::Conflict(_) => HttpError(error.to_api()),
+        _ => HttpError::from(error),
     }
-    if text.contains("profile ") {
-        return HttpError(ApiError::new(ErrorCode::NotFound, text));
-    }
-    HttpError::from(error)
 }
 
 // ---------------------------------------------------------------- 审批与项目信任（M4）
@@ -1012,6 +1084,8 @@ where
 
 mod admin;
 mod approvals;
+mod asset_groups;
+mod assets;
 mod auth;
 mod board;
 mod content;
@@ -1020,9 +1094,12 @@ mod models;
 mod review;
 mod sessions;
 mod tools;
+mod workspaces;
 
 pub use admin::*;
 pub use approvals::*;
+pub use asset_groups::*;
+pub use assets::*;
 pub use auth::*;
 pub use board::*;
 pub use content::*;
@@ -1031,3 +1108,4 @@ pub use models::*;
 pub use review::*;
 pub use sessions::*;
 pub use tools::*;
+pub use workspaces::*;

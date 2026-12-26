@@ -37,16 +37,44 @@ pub struct AnswerSummary {
 }
 
 /// 进程内的待回答登记表（落库交给 `wc-store::questions`）。
+type PendingMap = HashMap<String, (PendingQuestion, oneshot::Sender<String>)>;
+
 pub struct QuestionRegistry {
-    pending: Mutex<HashMap<String, (PendingQuestion, oneshot::Sender<String>)>>,
+    pending: Arc<Mutex<PendingMap>>,
     store: Arc<SqliteStore>,
+}
+
+/// 提问 future 被 drop/取消时的清理守卫：移除内存挂起项并把 DB 行标 `cancelled`。
+struct AskCleanupGuard {
+    pending: Arc<Mutex<PendingMap>>,
+    store: Arc<SqliteStore>,
+    question_id: String,
+    armed: bool,
+}
+
+impl Drop for AskCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.remove(&self.question_id);
+        }
+        let store = self.store.clone();
+        let question_id = self.question_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = store.finish_question(&question_id, "cancelled").await;
+            });
+        }
+    }
 }
 
 impl QuestionRegistry {
     /// 新建（过期清理的时限由 `list_pending` 的调用方传入，跟 `limits.question_timeout_seconds` 一致）。
     pub fn new(store: Arc<SqliteStore>) -> Self {
         Self {
-            pending: Mutex::new(HashMap::new()),
+            pending: Arc::new(Mutex::new(HashMap::new())),
             store,
         }
     }
@@ -63,7 +91,7 @@ impl QuestionRegistry {
         };
         let expired: Vec<String> = guard
             .iter()
-            .filter(|(_, (pending, _))| pending.age() > deadline)
+            .filter(|(_, (pending, sender))| sender.is_closed() || pending.age() > deadline)
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
@@ -87,7 +115,9 @@ impl QuestionRegistry {
         let Some((pending, sender)) = guard.remove(question_id) else {
             return Err(AnswerError::NotFound);
         };
-        let _ = sender.send(answer.clone());
+        if sender.is_closed() || sender.send(answer.clone()).is_err() {
+            return Err(AnswerError::NotFound);
+        }
         Ok(AnswerSummary {
             question_id: pending.request.question_id,
             session_id: pending.request.session_id,
@@ -129,7 +159,29 @@ impl PendingQuestion {
 impl QuestionHandler for QuestionRegistry {
     async fn ask(&self, request: QuestionRequest) -> Option<String> {
         let question_id = request.question_id.clone();
-        // 先落库（pending），重启后仍能看到未回答的问题。
+        let (sender, receiver) = oneshot::channel();
+        // 先插入内存 pending，再落库，确保接收端任何时刻都能在内存表里找到。
+        {
+            let Ok(mut guard) = self.pending.lock() else {
+                return None;
+            };
+            guard.insert(
+                question_id.clone(),
+                (
+                    PendingQuestion {
+                        request: request.clone(),
+                        created_at_ms: wc_core::clock::now_ms(),
+                    },
+                    sender,
+                ),
+            );
+        }
+        let mut cleanup = AskCleanupGuard {
+            pending: self.pending.clone(),
+            store: self.store.clone(),
+            question_id: question_id.clone(),
+            armed: true,
+        };
         let prompt_json = request.prompt.to_string();
         let expires_at = wc_core::clock::format_ms(request.expires_at_ms);
         if let Err(error) = self
@@ -145,31 +197,20 @@ impl QuestionHandler for QuestionRegistry {
             .await
         {
             tracing::warn!(%error, "问答记录落库失败");
+            cleanup.armed = false;
+            if let Ok(mut guard) = self.pending.lock() {
+                guard.remove(&question_id);
+            }
+            return None;
         }
         let _ = self
             .store
             .prune_expired_questions(&wc_core::clock::now_rfc3339())
             .await;
 
-        let (sender, receiver) = oneshot::channel();
-        {
-            let Ok(mut guard) = self.pending.lock() else {
-                let _ = self.store.finish_question(&question_id, "cancelled").await;
-                return None;
-            };
-            guard.insert(
-                question_id.clone(),
-                (
-                    PendingQuestion {
-                        request,
-                        created_at_ms: wc_core::clock::now_ms(),
-                    },
-                    sender,
-                ),
-            );
-        }
         match receiver.await {
             Ok(answer) => {
+                cleanup.armed = false;
                 let answer_json = serde_json::json!({ "answer": answer }).to_string();
                 if let Err(error) = self.store.answer_question(&question_id, &answer_json).await {
                     tracing::warn!(%error, "问答回答落库失败");
@@ -178,6 +219,7 @@ impl QuestionHandler for QuestionRegistry {
             }
             Err(_) => {
                 // 调用方超时/取消，或会话被删：库里标 timeout（已被取消的写 cancelled 会无操作）
+                cleanup.armed = false;
                 if let Ok(mut guard) = self.pending.lock() {
                     guard.remove(&question_id);
                 }

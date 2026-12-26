@@ -63,7 +63,8 @@ pub struct DigestOutcome {
     pub used_digest: bool,
     /// 失败/跳过原因（诊断用）。
     pub note: Option<String>,
-    pub stats: Option<CallStats>,
+    /// 本次 digest 过程中全部 LLM 调用的统计（含校验失败的重试，全部计入用量）。
+    pub stats: Vec<CallStats>,
 }
 
 impl DigestOutcome {
@@ -72,7 +73,7 @@ impl DigestOutcome {
             text: text.to_string(),
             used_digest: false,
             note: note.map(str::to_string),
-            stats: None,
+            stats: Vec::new(),
         }
     }
 }
@@ -82,6 +83,7 @@ pub async fn maybe_digest(
     runtime: Option<&Arc<ModelRuntime>>,
     config: &DigestConfig,
     original: &str,
+    input_chars: usize,
 ) -> DigestOutcome {
     if !config.enabled {
         return DigestOutcome::untouched(original, Some("disabled"));
@@ -96,22 +98,32 @@ pub async fn maybe_digest(
         return DigestOutcome::untouched(original, Some("digest_role_unbound"));
     }
 
+    // 送 digest 模型的输入先截断到设置预算（默认 24000 字符），避免上下文溢出。
+    let budget = input_chars.max(1_000);
+    let mut input: String = original.chars().take(budget).collect();
+    if original.chars().count() > budget {
+        input.push_str("\n…（输入过长已截断）");
+    }
     let messages = vec![
         wc_llm::ChatMessage::system(DIGEST_SYSTEM_PROMPT),
         wc_llm::ChatMessage::user(format!(
-            "工具输出（{} 字节）：\n\n{}",
+            "工具输出（{} 字节，送入 {} 字符）：\n\n{}",
             original.len(),
-            original
+            input.chars().count(),
+            input
         )),
     ];
 
     let mut last_note = "empty_digest";
+    let mut stats: Vec<CallStats> = Vec::new();
     for _attempt in 0..2 {
         match runtime
-            .complete_text(Role::Digest, messages.clone(), Some(1024))
+            .complete_text(Role::Digest, messages.clone(), Some(2048))
             .await
         {
             Ok((text, meta)) => {
+                // 每次成功返回的模型调用（包括随后校验失败的尝试）都计入用量。
+                stats.push(CallStats::from_meta(&meta));
                 let text = text.trim().to_string();
                 match validate_digest(original, &text) {
                     Ok(()) => {
@@ -119,7 +131,7 @@ pub async fn maybe_digest(
                             text,
                             used_digest: true,
                             note: None,
-                            stats: Some(CallStats::from_meta(&meta)),
+                            stats,
                         };
                     }
                     Err(reason) => last_note = reason,
@@ -127,11 +139,15 @@ pub async fn maybe_digest(
             }
             Err(error) => {
                 tracing::warn!(%error, "digest 调用失败，退回原文");
-                return DigestOutcome::untouched(original, Some("digest_call_failed"));
+                let mut outcome = DigestOutcome::untouched(original, Some("digest_call_failed"));
+                outcome.stats = stats;
+                return outcome;
             }
         }
     }
-    DigestOutcome::untouched(original, Some(last_note))
+    let mut outcome = DigestOutcome::untouched(original, Some(last_note));
+    outcome.stats = stats;
+    outcome
 }
 
 /// 确定性校验：摘要必须非空、更短，且保住「退出码」这类硬信息。
@@ -184,6 +200,7 @@ mod tests {
             timeouts: None,
             concurrency: None,
             caps: Caps::default(),
+            pricing: None,
             enabled: true,
         };
         Arc::new(ModelRuntime::new(
@@ -203,7 +220,7 @@ mod tests {
     #[tokio::test]
     async fn disabled_by_default_passes_output_through() {
         let long = "x".repeat(20_000);
-        let outcome = maybe_digest(None, &DigestConfig::default(), &long).await;
+        let outcome = maybe_digest(None, &DigestConfig::default(), &long, 24_000).await;
         assert!(!outcome.used_digest);
         assert_eq!(outcome.text.len(), long.len());
         assert_eq!(outcome.note.as_deref(), Some("disabled"));
@@ -216,7 +233,7 @@ mod tests {
             enabled: true,
             over_bytes: 1000,
         };
-        let outcome = maybe_digest(Some(&runtime), &config, "short output").await;
+        let outcome = maybe_digest(Some(&runtime), &config, "short output", 24_000).await;
         assert!(!outcome.used_digest);
         assert_eq!(outcome.text, "short output");
         assert_eq!(outcome.note.as_deref(), Some("below_threshold"));
@@ -238,11 +255,11 @@ mod tests {
             enabled: true,
             over_bytes: 1000,
         };
-        let outcome = maybe_digest(Some(&runtime), &config, &original).await;
+        let outcome = maybe_digest(Some(&runtime), &config, &original, 24_000).await;
         assert!(outcome.used_digest, "{:?}", outcome.note);
         assert!(outcome.text.len() < original.len());
         assert!(outcome.text.contains("[exit code: 3]"));
-        let stats = outcome.stats.unwrap();
+        let stats = outcome.stats.last().cloned().expect("应有统计");
         assert_eq!(stats.role, Role::Digest);
         assert!(stats.is_local);
     }
@@ -258,7 +275,7 @@ mod tests {
             enabled: true,
             over_bytes: 1000,
         };
-        let outcome = maybe_digest(Some(&runtime), &config, &original).await;
+        let outcome = maybe_digest(Some(&runtime), &config, &original, 24_000).await;
         assert!(!outcome.used_digest, "校验不过应退回原文");
         assert_eq!(outcome.text, original);
         assert_eq!(outcome.note.as_deref(), Some("exit_code_lost"));
@@ -286,6 +303,7 @@ mod tests {
             concurrency: None,
             caps: Caps::default(),
             enabled: true,
+            pricing: None,
         };
         let runtime = Arc::new(ModelRuntime::new(
             vec![ProfileHandle::new(profile, provider)],
@@ -303,7 +321,7 @@ mod tests {
             enabled: true,
             over_bytes: 100,
         };
-        let outcome = maybe_digest(Some(&runtime), &config, &"z".repeat(500)).await;
+        let outcome = maybe_digest(Some(&runtime), &config, &"z".repeat(500), 24_000).await;
         assert!(!outcome.used_digest);
         // digest 未绑定 → 回落时注意：角色解析会落到 executor（§4.2 的降级口径），
         // 所以这里只断言「没把原文弄丢」。

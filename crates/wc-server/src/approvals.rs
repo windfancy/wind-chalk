@@ -27,6 +27,8 @@ pub enum DecideError {
     NotFound,
     /// 传回的 `args_hash` 与挂起时不一致（参数被改过）。
     ArgsHashMismatch,
+    /// 审批已超时或已取消（等待方已不在）。
+    Closed,
 }
 
 /// 进程内的待审批登记表。
@@ -74,12 +76,17 @@ impl ApprovalRegistry {
         let Some((pending, sender)) = guard.remove(approval_id) else {
             return Err(DecideError::NotFound);
         };
+        if sender.is_closed() {
+            return Err(DecideError::Closed);
+        }
         if pending.request.args_hash != args_hash {
             // 参数哈希不一致：直接按拒绝处理，且不放回 pending（避免反复尝试）。
             let _ = sender.send(ApprovalDecision::Deny);
             return Err(DecideError::ArgsHashMismatch);
         }
-        let _ = sender.send(decision);
+        if sender.send(decision).is_err() {
+            return Err(DecideError::Closed);
+        }
         Ok(RequestSummary {
             approval_id: pending.request.approval_id,
             session_id: pending.request.session_id,
@@ -87,6 +94,39 @@ impl ApprovalRegistry {
             tool_name: pending.request.tool_name,
             decision,
         })
+    }
+
+    /// 取消一条挂起的审批（超时/执行侧取消）：移除并唤醒等待方按拒绝处理。
+    pub fn cancel(&self, approval_id: &str) -> bool {
+        let Ok(mut guard) = self.pending.lock() else {
+            return false;
+        };
+        let Some((_pending, sender)) = guard.remove(approval_id) else {
+            return false;
+        };
+        let _ = sender.send(ApprovalDecision::Deny);
+        true
+    }
+
+    /// 取消某个会话（可选限定 run）的全部挂起审批。
+    pub fn cancel_for_session(&self, session_id: &str, run_id: Option<&str>) -> usize {
+        let Ok(mut guard) = self.pending.lock() else {
+            return 0;
+        };
+        let ids: Vec<String> = guard
+            .iter()
+            .filter(|(_, (pending, _))| {
+                pending.request.session_id == session_id
+                    && run_id.is_none_or(|run| pending.request.run_id.as_deref() == Some(run))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            if let Some((_pending, sender)) = guard.remove(id) {
+                let _ = sender.send(ApprovalDecision::Deny);
+            }
+        }
+        ids.len()
     }
 
     /// 挂起数量（健康检查/测试用）。
@@ -156,6 +196,10 @@ impl From<DecideError> for wc_core::ApiError {
             DecideError::ArgsHashMismatch => wc_core::ApiError::new(
                 wc_core::ErrorCode::ApprovalStale,
                 "args_hash 与挂起的审批不一致：审批后参数被改过，已按拒绝处理",
+            ),
+            DecideError::Closed => wc_core::ApiError::new(
+                wc_core::ErrorCode::Conflict,
+                "审批已超时或已取消",
             ),
         }
     }

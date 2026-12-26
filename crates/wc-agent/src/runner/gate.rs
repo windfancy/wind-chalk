@@ -9,26 +9,35 @@ pub(super) async fn gate_check(
     risk: RiskLevel,
     args: &Value,
     workdir: &str,
+    approved: &mut bool,
 ) -> Option<ToolOutcome> {
-    let gate = spec.gate.clone()?;
-    // rate_policy：所有工具调用统一经令牌桶限速（tools.rate_limit_per_minute，0 = 不限）
+    // rate_policy：限速先于 gate 判空执行（`spec.gate = None` 时也生效）；桶 key 按会话隔离。
     if let Some(env) = &spec.env {
-        match tokio::time::timeout(
-            spec.tool_timeout,
-            env.invoke("rate_acquire", json!({"key": &call.name})),
-        )
-        .await
-        {
+        let key = format!("{}:{}", spec.session_id, call.name);
+        let rate_call = env.invoke("rate_acquire", json!({"key": key}));
+        let rate_result = tokio::select! {
+            _ = spec.cancel.cancelled() => return Some(ToolOutcome::cancelled()),
+            result = tokio::time::timeout(spec.tool_timeout, rate_call) => result,
+        };
+        match rate_result {
             Ok(Ok(_)) => {}
-            Ok(Err(error)) => return Some(ToolOutcome::failed(ErrorCode::ToolTimeout, error)),
+            Ok(Err(error)) => {
+                return Some(ToolOutcome::failed(ErrorCode::RateLimited, error));
+            }
             Err(_) => return Some(ToolOutcome::timeout("工具调用速率等待超时")),
         }
     }
+    let gate = spec.gate.clone()?;
     let hash = args_hash(&call.name, args);
     let scope = scope_key(&call.name, args, workdir);
 
     match gate.evaluate_scoped(&call.name, risk, args, workdir) {
-        GateOutcome::Allow => None,
+        // 审批门判定 Allow（风险未超上限 / 策略放行 / 会话授权命中）即为已批准：
+        // 注册表不再因原始风险档超过上限而二次拒绝（审批结果是最终结果）。
+        GateOutcome::Allow => {
+            *approved = true;
+            None
+        }
         GateOutcome::Deny { rule_id, reason } => {
             publish(
                 spec,
@@ -58,6 +67,7 @@ pub(super) async fn gate_check(
                     decision: "deny".to_string(),
                     decided_by: "rule".to_string(),
                     reason: Some(reason.clone()),
+                    details: None,
                 })
                 .await;
             let denied = if rule_id == "target_scope" {
@@ -73,6 +83,7 @@ pub(super) async fn gate_check(
             let is_policy_require = rule_text.starts_with("policy:");
             // Turbo：自动批准风险上限/审批规则触发的审批；硬拒、目标范围与强制审批策略仍生效。
             if gate.config().turbo && !is_target_scope && !is_policy_require {
+                *approved = true;
                 publish(
                     spec,
                     Channel::Execution,
@@ -102,6 +113,7 @@ pub(super) async fn gate_check(
                         decision: "allow_once".to_string(),
                         decided_by: "turbo".to_string(),
                         reason: None,
+                        details: None,
                     })
                     .await;
                 return None;
@@ -137,43 +149,77 @@ pub(super) async fn gate_check(
                 rule_hit: rule_hit.clone(),
                 scope_key: scope.clone(),
             };
-            let (decision, decided_by) = match spec.approvals.clone() {
+            let resolution = match spec.approvals.clone() {
                 Some(handler) => {
-                    match tokio::time::timeout(
-                        gate.config().approval_timeout,
-                        handler.decide(request),
-                    )
-                    .await
-                    {
-                        Ok(decision) => (decision, "human"),
-                        Err(_) => (ApprovalDecision::Deny, "timeout"),
+                    let wait = handler.decide_resolved(request);
+                    tokio::select! {
+                        _ = spec.cancel.cancelled() => {
+                            publish(
+                                spec,
+                                Channel::Execution,
+                                "approval.resolved",
+                                "tool_gateway",
+                                json!({
+                                    "approval_id": approval_id,
+                                    "tool_call_id": call.id,
+                                    "tool_name": call.name,
+                                    "decision": "deny",
+                                    "decided_by": "cancelled",
+                                    "reason": "运行已取消",
+                                }),
+                            );
+                            let _ = spec
+                                .store
+                                .record_approval_decision(crate::store::ApprovalDecisionRecord {
+                                    approval_id: Some(approval_id),
+                                    session_id: spec.session_id.clone(),
+                                    run_id: Some(spec.run_id.clone()),
+                                    tool_name: call.name.clone(),
+                                    args_hash: Some(hash.clone()),
+                                    risk: Some(risk.as_str().to_string()),
+                                    rule_hit: rule_hit.clone(),
+                                    decision: "deny".to_string(),
+                                    decided_by: "cancelled".to_string(),
+                                    reason: Some("运行已取消".to_string()),
+                                    details: None,
+                                })
+                                .await;
+                            return Some(ToolOutcome::cancelled());
+                        }
+                        result = tokio::time::timeout(
+                            gate.config().approval_timeout,
+                            wait,
+                        ) => match result {
+                            Ok(resolution) => resolution,
+                            Err(_) => wc_tools::ApprovalResolution {
+                                decision: ApprovalDecision::Deny,
+                                decided_by: "timeout".to_string(),
+                                reason: Some("审批超时，按拒绝处理".to_string()),
+                                details: None,
+                            },
+                        },
                     }
                 }
-                None => (ApprovalDecision::Deny, "system"),
+                None => wc_tools::ApprovalResolution {
+                    decision: ApprovalDecision::Deny,
+                    decided_by: "system".to_string(),
+                    reason: Some("没有可用的审批处理器".to_string()),
+                    details: None,
+                },
             };
-            // TOCTOU：审批与参数哈希绑定，执行前再核一次。
-            let still_same = args_hash(&call.name, args) == hash;
-            if !still_same {
-                publish(
-                    spec,
-                    Channel::System,
-                    "notice",
-                    "tool_gateway",
-                    json!({
-                        "code": "approval_args_changed",
-                        "text": "审批后参数发生变化，已按拒绝处理",
-                        "level": "error",
-                    }),
-                );
-            }
-            let effective = if still_same {
-                decision
-            } else {
-                ApprovalDecision::Deny
-            };
+            let decision = resolution.decision;
+            let decided_by = resolution.decided_by.clone();
+            let reason = resolution.reason.clone();
+            let details = resolution.details.clone().map(|value| value.to_string());
+            // 审批参数防篡改由审批入口按 args_hash 校验（/decide 提交的 hash 必须与审批一致）。
+            let effective = decision;
             match effective {
-                ApprovalDecision::AllowSession => gate.grant(&call.name, &scope),
-                ApprovalDecision::AllowOnce | ApprovalDecision::Deny => {}
+                ApprovalDecision::AllowSession => {
+                    *approved = true;
+                    gate.grant(&call.name, &scope);
+                }
+                ApprovalDecision::AllowOnce => *approved = true,
+                ApprovalDecision::Deny => {}
             }
             publish(
                 spec,
@@ -201,8 +247,9 @@ pub(super) async fn gate_check(
                     risk: Some(risk.as_str().to_string()),
                     rule_hit,
                     decision: effective.as_str().to_string(),
-                    decided_by: decided_by.to_string(),
-                    reason: (!still_same).then(|| "审批后参数发生变化".to_string()),
+                    decided_by: decided_by.clone(),
+                    reason,
+                    details,
                 })
                 .await;
             match effective {

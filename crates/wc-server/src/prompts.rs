@@ -23,16 +23,28 @@ pub struct PromptResource {
     pub description: String,
     #[serde(skip_serializing)]
     pub body: String,
-    /// `global` / `project`
+    /// 路由用意图关键词（frontmatter `intents`，逗号或 `[a, b]`）。
+    #[serde(default)]
+    pub intents: Vec<String>,
+    /// 适用阶段（frontmatter `stages`）。
+    #[serde(default)]
+    pub stages: Vec<String>,
+    /// 推荐工具链（frontmatter `tool_chain`）。
+    #[serde(default)]
+    pub tool_chain: Vec<String>,
+    /// `builtin` / `global` / `project`
     pub source: String,
     pub path: String,
     /// 是否会被加载注入（项目级未信任时为 false）。
     pub active: bool,
     /// 项目级资源是否已通过信任门（全局资源恒为 true）。
     pub trusted: bool,
+    /// 资源启停开关（`resource_states`；默认启用；停用后不参与注入与路由）。
+    pub enabled: bool,
 }
 
-fn validate_name(name: &str) -> Result<String, String> {
+/// 校验资源/工具名：拒绝 `.`、`..`、首尾点、连续点、Windows 保留设备名与路径分隔符。
+pub(crate) fn validate_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     let valid = !trimmed.is_empty()
         && trimmed.len() <= 48
@@ -42,30 +54,186 @@ fn validate_name(name: &str) -> Result<String, String> {
     if !valid {
         return Err("名字只能是 1–48 位字母、数字与 _ - .".to_string());
     }
+    if trimmed == "." || trimmed == ".." || trimmed.starts_with('.') || trimmed.ends_with('.') {
+        return Err("名字不能是 . / ..，也不能以点开头或结尾".to_string());
+    }
+    if trimmed.contains("..") {
+        return Err("名字不能包含连续的 ..".to_string());
+    }
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved {
+        return Err("名字不能使用 Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）".to_string());
+    }
     Ok(trimmed.to_string())
+}
+
+/// 原子写文件：同目录临时文件写满并 fsync 后 rename 覆盖，失败清理临时文件。
+pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "目标路径没有父目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|error| format!("创建目录失败: {error}"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("tmp");
+    let tmp = parent.join(format!(".{file_name}.tmp-{}", wc_core::ids::new_id("w")));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入临时文件失败: {error}"));
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换文件失败: {error}"));
+    }
+    Ok(())
+}
+
+/// 断言目标路径位于资源根目录之下（canonical 路径前缀校验，防目录穿越）。
+fn ensure_within_root(root: &Path, target: &Path) -> Result<(), String> {
+    let root_canonical = root
+        .canonicalize()
+        .map_err(|error| format!("解析资源根目录失败: {error}"))?;
+    let target_canonical = target
+        .canonicalize()
+        .map_err(|error| format!("解析资源路径失败: {error}"))?;
+    if !target_canonical.starts_with(&root_canonical) {
+        return Err("资源路径超出允许的根目录".to_string());
+    }
+    Ok(())
 }
 
 /// 解析可选的 frontmatter（`---\nkey: value\n---` 开头），返回 `(description, body)`。
 pub fn parse_frontmatter(content: &str) -> (String, String) {
+    let parsed = parse_frontmatter_meta(content);
+    (parsed.description, parsed.body)
+}
+
+/// frontmatter 元数据（skill 路由用）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrontmatterMeta {
+    pub description: String,
+    pub body: String,
+    pub intents: Vec<String>,
+    pub stages: Vec<String>,
+    pub tool_chain: Vec<String>,
+}
+
+fn parse_list_value(value: &str) -> Vec<String> {
+    let trimmed = value.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed
+        .split(',')
+        .map(|item| item.trim().trim_matches('"').trim_matches('\'').to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+/// 解析 frontmatter 的 description / intents / stages / tool_chain 与正文。
+pub fn parse_frontmatter_meta(content: &str) -> FrontmatterMeta {
     let content = content.replace("\r\n", "\n");
     let Some(rest) = content.strip_prefix("---\n") else {
-        return (first_line_summary(&content), content.to_string());
+        return FrontmatterMeta {
+            description: first_line_summary(&content),
+            body: content,
+            ..FrontmatterMeta::default()
+        };
     };
     let Some((front, body)) = rest.split_once("\n---\n") else {
-        return (first_line_summary(&content), content.to_string());
+        return FrontmatterMeta {
+            description: first_line_summary(&content),
+            body: content,
+            ..FrontmatterMeta::default()
+        };
     };
-    let mut description = String::new();
+    let mut meta = FrontmatterMeta::default();
     for line in front.lines() {
-        if let Some((key, value)) = line.split_once(':')
-            && key.trim() == "description"
-        {
-            description = value.trim().trim_matches('"').to_string();
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "description" => {
+                meta.description = value.trim().trim_matches('"').to_string();
+            }
+            "intents" => meta.intents = parse_list_value(value),
+            "stages" => meta.stages = parse_list_value(value),
+            "tool_chain" => meta.tool_chain = parse_list_value(value),
+            _ => {}
         }
     }
-    if description.is_empty() {
-        description = first_line_summary(body);
+    if meta.description.is_empty() {
+        meta.description = first_line_summary(body);
     }
-    (description, body.trim_start_matches('\n').to_string())
+    meta.body = body.trim_start_matches('\n').to_string();
+    meta
+}
+
+/// 编译进二进制的内置安全测试技能文档（与 `wc-tools::catalog` 元数据对应）。
+pub const BUILTIN_SKILL_DOCS: &[(&str, &str)] = &[
+    (
+        "scope-and-safety",
+        include_str!("../builtin-skills/scope-and-safety.md"),
+    ),
+    (
+        "port-service-enum",
+        include_str!("../builtin-skills/port-service-enum.md"),
+    ),
+    ("web-recon", include_str!("../builtin-skills/web-recon.md")),
+    (
+        "vuln-probe",
+        include_str!("../builtin-skills/vuln-probe.md"),
+    ),
+    (
+        "verify-report",
+        include_str!("../builtin-skills/verify-report.md"),
+    ),
+    (
+        "evidence-data",
+        include_str!("../builtin-skills/evidence-data.md"),
+    ),
+    (
+        "shell-session",
+        include_str!("../builtin-skills/shell-session.md"),
+    ),
+];
+
+/// 构造内置技能资源（source=builtin，恒可信、恒激活）。
+pub fn builtin_resources() -> Vec<PromptResource> {
+    BUILTIN_SKILL_DOCS
+        .iter()
+        .map(|(name, content)| {
+            let parsed = parse_frontmatter_meta(content);
+            PromptResource {
+                name: (*name).to_string(),
+                kind: "skill".to_string(),
+                description: parsed.description,
+                body: parsed.body,
+                intents: parsed.intents,
+                stages: parsed.stages,
+                tool_chain: parsed.tool_chain,
+                source: "builtin".to_string(),
+                path: format!("builtin:{name}"),
+                active: true,
+                trusted: true,
+                enabled: true,
+            }
+        })
+        .collect()
 }
 
 fn first_line_summary(body: &str) -> String {
@@ -107,33 +275,57 @@ fn scan_dir(dir: &Path, kind: &str, source: &str, trusted: bool, out: &mut Vec<P
                 continue;
             }
             let body = std::fs::read_to_string(&skill_file).unwrap_or_default();
-            let (description, body) = parse_frontmatter(&body);
+            let parsed = parse_frontmatter_meta(&body);
             out.push(PromptResource {
                 name: name.to_string(),
                 kind: kind.to_string(),
-                description,
-                body,
+                description: parsed.description,
+                body: parsed.body,
+                intents: parsed.intents,
+                stages: parsed.stages,
+                tool_chain: parsed.tool_chain,
                 source: source.to_string(),
                 path: skill_file.to_string_lossy().to_string(),
                 active: trusted,
                 trusted,
+                enabled: true,
             });
         } else if path.is_file() && is_markdown(&path) {
             let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
                 continue;
             };
             let body = std::fs::read_to_string(&path).unwrap_or_default();
-            let (description, body) = parse_frontmatter(&body);
+            let parsed = parse_frontmatter_meta(&body);
             out.push(PromptResource {
                 name: stem.to_string(),
                 kind: kind.to_string(),
-                description,
-                body,
+                description: parsed.description,
+                body: parsed.body,
+                intents: parsed.intents,
+                stages: parsed.stages,
+                tool_chain: parsed.tool_chain,
                 source: source.to_string(),
                 path: path.to_string_lossy().to_string(),
                 active: trusted,
                 trusted,
+                enabled: true,
             });
+        }
+    }
+}
+
+/// 按 `resource_states` 应用启停：停用的资源 `enabled=false` 且 `active=false`。
+pub fn apply_enabled_states(resources: &mut [PromptResource], states: &[wc_store::ResourceState]) {
+    for resource in resources {
+        let state = states.iter().find(|state| {
+            state.kind == resource.kind
+                && state.name == resource.name
+                && state.scope == resource.source
+        });
+        let enabled = state.map(|state| state.enabled).unwrap_or(true);
+        resource.enabled = enabled;
+        if !enabled {
+            resource.active = false;
         }
     }
 }
@@ -147,6 +339,8 @@ pub fn list_all(
 ) -> Vec<PromptResource> {
     let mut resources: Vec<PromptResource> = Vec::new();
     if skills_enabled {
+        // 内置安全测试技能先入列；全局/项目同名可覆盖（项目未信任时保留为 inactive）。
+        resources.extend(builtin_resources());
         scan_dir(
             &paths.home.join("skills"),
             "skill",
@@ -265,12 +459,14 @@ pub fn save_resource(
     let path = if kind == "skill" {
         let dir = root.join(&name);
         std::fs::create_dir_all(&dir).map_err(|error| format!("创建目录失败: {error}"))?;
+        ensure_within_root(&root, &dir)?;
         dir.join("SKILL.md")
     } else {
         std::fs::create_dir_all(&root).map_err(|error| format!("创建目录失败: {error}"))?;
+        ensure_within_root(&root, &root)?;
         root.join(format!("{name}.md"))
     };
-    std::fs::write(&path, content).map_err(|error| format!("写入失败: {error}"))?;
+    write_atomic(&path, content)?;
     Ok(path)
 }
 
@@ -284,14 +480,22 @@ pub fn delete_resource(
 ) -> Result<bool, String> {
     let name = validate_name(name)?;
     let root = scope_root(paths, cwd, scope, kind)?;
+    if !root.is_dir() {
+        return Ok(false);
+    }
     if kind == "skill" {
         let dir = root.join(&name);
         if !dir.is_dir() {
             return Ok(false);
         }
+        ensure_within_root(&root, &dir)?;
         // 只删 SKILL.md 与（空）目录，不递归删用户其它文件
         let skill_file = dir.join("SKILL.md");
-        let removed = std::fs::remove_file(&skill_file).is_ok();
+        let removed = match std::fs::remove_file(&skill_file) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(format!("删除失败: {error}")),
+        };
         let _ = std::fs::remove_dir(&dir);
         Ok(removed)
     } else {
@@ -299,6 +503,7 @@ pub fn delete_resource(
         if !path.is_file() {
             return Ok(false);
         }
+        ensure_within_root(&root, &path)?;
         std::fs::remove_file(&path)
             .map(|_| true)
             .map_err(|error| format!("删除失败: {error}"))
@@ -316,6 +521,48 @@ mod tests {
         let project = dir.path().join("proj");
         std::fs::create_dir_all(&project).unwrap();
         (paths, dir, project)
+    }
+
+    #[test]
+    fn builtin_skills_cover_catalog_metadata() {
+        let chains: std::collections::BTreeSet<String> = builtin_resources()
+            .into_iter()
+            .flat_map(|resource| resource.tool_chain)
+            .collect();
+        for meta in wc_tools::catalog::all() {
+            // bash / powershell 是兼容路径，不属于推荐工具链。
+            if matches!(meta.name, "bash" | "powershell") {
+                continue;
+            }
+            assert!(
+                chains.contains(meta.name),
+                "内置 skill 文档未覆盖工具 {}",
+                meta.name
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_skills_carry_metadata_and_are_active() {
+        let builtin = builtin_resources();
+        assert!(builtin.iter().any(|item| item.name == "port-service-enum"));
+        let port = builtin
+            .iter()
+            .find(|item| item.name == "port-service-enum")
+            .unwrap();
+        assert_eq!(port.source, "builtin");
+        assert!(port.trusted && port.active);
+        assert!(port.intents.iter().any(|intent| intent == "端口扫描"));
+        assert!(port.tool_chain.iter().any(|tool| tool == "port_scan"));
+        assert!(port.body.contains("port_scan"));
+
+        let (paths, _dir, project) = paths_and_project();
+        let active = load_active(&paths, Some(&project), true, true);
+        assert!(active.iter().any(|item| item.source == "builtin"));
+        assert!(
+            load_active(&paths, Some(&project), false, false).is_empty(),
+            "skills 开关关闭时内置技能也不应注入"
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use wc_core::ModelProfile;
-use wc_core::roles::{Role, RoleBinding};
+use wc_core::roles::RoleBinding;
 
 /// 检查当前运行时配置，返回问题列表（空 = 健康）。
 pub fn config_issues(
@@ -100,15 +100,18 @@ pub fn config_issues(
         }
     }
 
-    // 4) 关键角色提示。
-    let has_judge = bindings.iter().any(|binding| binding.role == Role::Judge);
-    if !has_judge {
+    if !bindings
+        .iter()
+        .any(|binding| binding.role == wc_core::roles::Role::Approver)
+    {
         push(
             "warning",
-            "roles.judge",
-            "未绑定 judge 角色：Manual 语义验收将只能标 unverified（不会通过）".to_string(),
+            "roles.approver",
+            "未绑定 approver 角色：工具自动审批与 finding 自动审核不可用（将全部回落人工）"
+                .to_string(),
         );
     }
+
     if active.unwrap_or("").trim().is_empty() && available.is_empty() {
         push(
             "warning",
@@ -123,6 +126,7 @@ pub fn config_issues(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wc_core::roles::Role;
 
     fn profile(name: &str, enabled: bool) -> ModelProfile {
         serde_json::from_value(json!({
@@ -161,7 +165,7 @@ mod tests {
         let profiles = vec![profile("local", true)];
         let bindings = vec![
             binding(Role::Executor, "local", &[]),
-            binding(Role::Judge, "local", &[]),
+            binding(Role::Approver, "local", &[]),
         ];
         let issues = config_issues(&settings, &profiles, &bindings, Some("local"));
         assert!(issues.is_empty(), "{issues:?}");
@@ -178,7 +182,7 @@ mod tests {
         let profiles = vec![profile("local", true)];
         let bindings = vec![
             binding(Role::Executor, "local", &[]),
-            binding(Role::Judge, "local", &[]),
+            binding(Role::Approver, "local", &[]),
         ];
         let issues = config_issues(&settings, &profiles, &bindings, Some("local"));
         for key in [
@@ -207,7 +211,7 @@ mod tests {
         let profiles = vec![profile("local", true)];
         let bindings = vec![
             binding(Role::Executor, "local", &[]),
-            binding(Role::Judge, "local", &[]),
+            binding(Role::Approver, "local", &[]),
         ];
         let issues = config_issues(&settings, &profiles, &bindings, Some("local"));
         assert!(
@@ -238,7 +242,7 @@ mod tests {
                 >= 2,
             "主绑定与降级链都要报: {issues:?}"
         );
-        assert!(keys.contains(&"roles.judge"), "{issues:?}");
+        assert!(keys.contains(&"roles.approver"), "{issues:?}");
         assert!(
             !keys.contains(&"model_profiles"),
             "有可用 profile 时不报: {issues:?}"
@@ -249,7 +253,7 @@ mod tests {
     fn no_usable_profile_warns() {
         let settings = healthy_map();
         let profiles = vec![profile("off", false)];
-        let bindings = vec![binding(Role::Judge, "off", &[])];
+        let bindings = vec![binding(Role::Approver, "off", &[])];
         let issues = config_issues(&settings, &profiles, &bindings, None);
         assert!(
             issues.iter().any(|issue| issue["key"] == "model_profiles"),

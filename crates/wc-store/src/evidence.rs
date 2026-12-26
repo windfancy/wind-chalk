@@ -1,10 +1,11 @@
-//! 证据账本（§6.2）：内容寻址落盘 + 去重 + 引用计数。
+//! 证据账本（§6.2）：内容寻址落盘 + 去重 + 关联表（`evidence_links`）。
 //!
 //! 布局：`data/evidence/<sha256>`（临时文件 + rename 原子落盘）；同一
-//! `(session_id, sha256, kind)` 复用同一条记录并把 `ref_count` 加一，避免
-//! 重复输出把库撑大。
+//! `(session_id, sha256, kind)` 复用同一条内容主表行；每次产出（运行/工具调用/节点）
+//! 都插入一条 `evidence_links` 关联，查询按关联表检索。
 
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,7 @@ pub struct NewEvidence {
     pub session_id: String,
     pub run_id: Option<String>,
     pub tool_call_id: Option<String>,
+    pub node_key: Option<String>,
     /// `tool_output` / `artifact` / `test` / `file`。
     pub kind: String,
     pub bytes: Vec<u8>,
@@ -26,7 +28,7 @@ pub struct NewEvidence {
     pub meta_json: Option<String>,
 }
 
-/// 证据行。
+/// 证据行（主表属性 + 最近一条关联的上下文）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidenceRow {
     pub id: String,
@@ -40,27 +42,29 @@ pub struct EvidenceRow {
     pub mime: Option<String>,
     pub meta_json: Option<String>,
     pub created_at: String,
-    pub ref_count: i64,
 }
 
 impl SqliteStore {
-    /// 写入证据：算 hash → 落文件 → 写（或复用）行。
+    /// 写入证据：算 hash → 落文件 → 写（或复用）主表行并追加一条关联。
     pub async fn write_evidence(&self, dir: &Path, input: NewEvidence) -> Result<EvidenceRow> {
         let sha256 = hex::encode(Sha256::digest(&input.bytes));
         let path = dir.join(&sha256);
         write_content_addressed(dir, &path, &input.bytes).await?;
 
-        let id = wc_core::ids::new_id("ev");
+        let new_id = wc_core::ids::new_id("ev");
+        let link_id = wc_core::ids::new_id("el");
         let now = wc_core::clock::now_rfc3339();
-        let relative = format!("evidence/{sha256}");
+        let relative = path.to_string_lossy().replace('\\', "/");
         let bytes = input.bytes.len() as i64;
         let sha_for_query = sha256.clone();
 
         let row = self
             .db()
             .run(move |conn| {
-                // 同一会话同一内容同一类型 → 复用行并加引用计数。
-                let existing: Option<String> = conn
+                let transaction = conn.transaction_with_behavior(
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
+                let existing: Option<String> = transaction
                     .query_row(
                         "SELECT id FROM evidence WHERE session_id = ?1 AND sha256 = ?2 AND kind = ?3 LIMIT 1",
                         params![input.session_id, sha_for_query, input.kind],
@@ -68,36 +72,43 @@ impl SqliteStore {
                     )
                     .optional()?;
                 let id = match existing {
-                    Some(existing) => {
-                        conn.execute(
-                            "UPDATE evidence SET ref_count = ref_count + 1 WHERE id = ?1",
-                            params![existing],
-                        )?;
-                        existing
-                    }
+                    Some(existing) => existing,
                     None => {
-                        conn.execute(
-                            "INSERT INTO evidence(id, session_id, run_id, tool_call_id, kind, path, sha256,
-                                                  bytes, mime, meta_json, created_at, ref_count)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
+                        transaction.execute(
+                            "INSERT INTO evidence(id, session_id, kind, sha256, path, bytes, mime, created_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                             params![
-                                id,
+                                new_id,
                                 input.session_id,
-                                input.run_id,
-                                input.tool_call_id,
                                 input.kind,
-                                relative,
                                 sha256,
+                                relative,
                                 bytes,
                                 input.mime,
-                                input.meta_json,
                                 now,
                             ],
                         )?;
-                        id
+                        new_id
                     }
                 };
-                get_evidence_sync(conn, &id)?.ok_or_else(|| StoreError::Migration("证据写入后读不回".into()))
+                transaction.execute(
+                    "INSERT OR IGNORE INTO evidence_links(id, evidence_id, session_id, run_id,
+                                                          tool_call_id, node_key, meta_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        link_id,
+                        id,
+                        input.session_id,
+                        input.run_id,
+                        input.tool_call_id,
+                        input.node_key,
+                        input.meta_json,
+                        now,
+                    ],
+                )?;
+                transaction.commit()?;
+                get_evidence_sync(conn, &id)?
+                    .ok_or_else(|| StoreError::Migration("证据写入后读不回".into()))
             })
             .await?;
         Ok(row)
@@ -111,15 +122,29 @@ impl SqliteStore {
             .await
     }
 
-    /// 某会话的全部证据（新的在前）。
+    /// 某会话（含其全部后代子会话）通过关联表关联到的全部证据（新的在前）。
     pub async fn evidence_for_session(&self, session_id: &str) -> Result<Vec<EvidenceRow>> {
         let session_id = session_id.to_string();
         self.db()
             .run(move |conn| {
                 let mut statement = conn.prepare(
-                    "SELECT id, session_id, run_id, tool_call_id, kind, path, sha256, bytes, mime,
-                            meta_json, created_at, ref_count
-                     FROM evidence WHERE session_id = ?1 ORDER BY created_at DESC, id DESC",
+                    "WITH RECURSIVE tree(id) AS (
+                         SELECT id FROM sessions WHERE id = ?1
+                         UNION ALL
+                         SELECT s.id FROM sessions s JOIN tree t ON s.parent_session_id = t.id
+                     )
+                     SELECT DISTINCT e.id, e.session_id, e.kind, e.path, e.sha256, e.bytes, e.mime,
+                            e.created_at, e.path,
+                            (SELECT l.run_id FROM evidence_links l WHERE l.evidence_id = e.id
+                              ORDER BY l.created_at DESC, l.id DESC LIMIT 1),
+                            (SELECT l.tool_call_id FROM evidence_links l WHERE l.evidence_id = e.id
+                              ORDER BY l.created_at DESC, l.id DESC LIMIT 1),
+                            (SELECT l.meta_json FROM evidence_links l WHERE l.evidence_id = e.id
+                              ORDER BY l.created_at DESC, l.id DESC LIMIT 1)
+                     FROM evidence e
+                     JOIN evidence_links l ON l.evidence_id = e.id
+                     WHERE l.session_id IN (SELECT id FROM tree)
+                     ORDER BY e.created_at DESC, e.id DESC",
                 )?;
                 let rows = statement.query_map(params![session_id], row_to_evidence)?;
                 let mut collected = Vec::new();
@@ -131,13 +156,16 @@ impl SqliteStore {
             .await
     }
 
-    /// 某次运行的证据 id 列表（judge 只能引用这些）。
+    /// 某次运行的证据 id 列表（按关联表检索；同一证据跨运行重复产出也能查到）。
     pub async fn evidence_ids_for_run(&self, run_id: &str) -> Result<Vec<String>> {
         let run_id = run_id.to_string();
         self.db()
             .run(move |conn| {
                 let mut statement = conn.prepare(
-                    "SELECT id FROM evidence WHERE run_id = ?1 ORDER BY created_at ASC, id ASC",
+                    "SELECT DISTINCT l.evidence_id FROM evidence_links l
+                     JOIN evidence e ON e.id = l.evidence_id
+                     WHERE l.run_id = ?1
+                     ORDER BY e.created_at ASC, e.id ASC",
                 )?;
                 let rows = statement.query_map(params![run_id], |row| row.get::<_, String>(0))?;
                 let mut ids = Vec::new();
@@ -149,15 +177,75 @@ impl SqliteStore {
             .await
     }
 
-    /// 把证据 id 回填到工具调用记录。
-    pub async fn attach_tool_evidence(&self, tool_call_id: &str, evidence_id: &str) -> Result<()> {
-        let tool_call_id = tool_call_id.to_string();
+    /// 某次运行在指定节点上产出的证据 id 列表。
+    pub async fn evidence_ids_for_run_node(
+        &self,
+        run_id: &str,
+        node_key: &str,
+    ) -> Result<Vec<String>> {
+        let run_id = run_id.to_string();
+        let node_key = node_key.to_string();
+        self.db()
+            .run(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT DISTINCT l.evidence_id FROM evidence_links l
+                     JOIN evidence e ON e.id = l.evidence_id
+                     WHERE l.run_id = ?1 AND l.node_key = ?2
+                     ORDER BY e.created_at ASC, e.id ASC",
+                )?;
+                let rows =
+                    statement.query_map(params![run_id, node_key], |row| row.get::<_, String>(0))?;
+                let mut ids = Vec::new();
+                for row in rows {
+                    ids.push(row?);
+                }
+                Ok(ids)
+            })
+            .await
+    }
+
+    /// 证据 id 是否属于给定会话树（根会话 + 全部后代子会话）。
+    pub async fn evidence_in_session_tree(
+        &self,
+        root_session_id: &str,
+        evidence_id: &str,
+    ) -> Result<bool> {
+        let root = root_session_id.to_string();
+        let evidence_id = evidence_id.to_string();
+        self.db()
+            .run(move |conn| {
+                let found: Option<i64> = conn
+                    .query_row(
+                        "WITH RECURSIVE tree(id) AS (
+                             SELECT id FROM sessions WHERE id = ?1
+                             UNION ALL
+                             SELECT s.id FROM sessions s JOIN tree t ON s.parent_session_id = t.id
+                         )
+                         SELECT 1 FROM evidence e
+                         WHERE e.id = ?2
+                           AND (e.session_id IN (SELECT id FROM tree)
+                                OR EXISTS (SELECT 1 FROM evidence_links l
+                                           WHERE l.evidence_id = e.id
+                                             AND l.session_id IN (SELECT id FROM tree)))
+                         LIMIT 1",
+                        params![root, evidence_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                Ok(found.is_some())
+            })
+            .await
+    }
+
+    /// 把证据 id 回填到工具调用记录（按内部记录 id）。
+    pub async fn attach_tool_evidence(&self, record_id: &str, evidence_id: &str) -> Result<()> {
+        let record_id = record_id.to_string();
         let evidence_id = evidence_id.to_string();
         self.db()
             .run(move |conn| {
                 conn.execute(
                     "UPDATE tool_calls SET evidence_id = ?2 WHERE id = ?1",
-                    params![tool_call_id, evidence_id],
+                    params![record_id, evidence_id],
                 )?;
                 Ok(())
             })
@@ -193,25 +281,30 @@ fn row_to_evidence(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvidenceRow> {
     Ok(EvidenceRow {
         id: row.get(0)?,
         session_id: row.get(1)?,
-        run_id: row.get(2)?,
-        tool_call_id: row.get(3)?,
-        kind: row.get(4)?,
-        path: row.get(5)?,
-        sha256: row.get(6)?,
-        bytes: row.get(7)?,
-        mime: row.get(8)?,
-        meta_json: row.get(9)?,
-        created_at: row.get(10)?,
-        ref_count: row.get(11)?,
+        kind: row.get(2)?,
+        path: row.get(3)?,
+        sha256: row.get(4)?,
+        bytes: row.get(5)?,
+        mime: row.get(6)?,
+        created_at: row.get(7)?,
+        run_id: row.get(9)?,
+        tool_call_id: row.get(10)?,
+        meta_json: row.get(11)?,
     })
 }
 
 fn get_evidence_sync(conn: &rusqlite::Connection, id: &str) -> Result<Option<EvidenceRow>> {
     Ok(conn
         .query_row(
-            "SELECT id, session_id, run_id, tool_call_id, kind, path, sha256, bytes, mime,
-                    meta_json, created_at, ref_count
-             FROM evidence WHERE id = ?1",
+            "SELECT e.id, e.session_id, e.kind, e.path, e.sha256, e.bytes, e.mime, e.created_at,
+                    e.path,
+                    (SELECT l.run_id FROM evidence_links l WHERE l.evidence_id = e.id
+                      ORDER BY l.created_at DESC, l.id DESC LIMIT 1),
+                    (SELECT l.tool_call_id FROM evidence_links l WHERE l.evidence_id = e.id
+                      ORDER BY l.created_at DESC, l.id DESC LIMIT 1),
+                    (SELECT l.meta_json FROM evidence_links l WHERE l.evidence_id = e.id
+                      ORDER BY l.created_at DESC, l.id DESC LIMIT 1)
+             FROM evidence e WHERE e.id = ?1",
             params![id],
             row_to_evidence,
         )
@@ -221,7 +314,7 @@ fn get_evidence_sync(conn: &rusqlite::Connection, id: &str) -> Result<Option<Evi
 /// 存储回收报告（`wind-chalk gc` 用）。
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct GcReport {
-    /// 删掉的证据行（会话已不存在且超过保留期）
+    /// 删掉的证据行（无任何关联引用且超过保留期）
     pub evidence_rows_removed: usize,
     /// 删掉的 `data/evidence/` 孤儿文件
     pub evidence_files_removed: usize,
@@ -230,8 +323,8 @@ pub struct GcReport {
 }
 
 impl SqliteStore {
-    /// 回收存储（§6.2）：删掉「会话已不存在且早于 `cutoff_rfc3339`」的证据行，
-    /// 再删掉两个内容寻址目录里不再被任何行引用的孤儿文件（不动被引用的文件）。
+    /// 回收存储（§6.2）：删掉「无任何关联引用（`evidence_links`/`finding_evidence`）且早于
+    /// `cutoff_rfc3339`」的证据行，再删掉两个内容寻址目录里不再被任何行引用的孤儿文件。
     pub async fn gc_storage(
         &self,
         evidence_dir: &Path,
@@ -245,7 +338,8 @@ impl SqliteStore {
                 let changed = conn.execute(
                     "DELETE FROM evidence
                      WHERE created_at < ?1
-                       AND ref_count <= 0",
+                       AND NOT EXISTS (SELECT 1 FROM evidence_links l WHERE l.evidence_id = evidence.id)
+                       AND NOT EXISTS (SELECT 1 FROM finding_evidence f WHERE f.evidence_id = evidence.id)",
                     params![cutoff],
                 )?;
                 Ok(changed)
@@ -277,8 +371,18 @@ impl SqliteStore {
             })
             .await?;
 
-        let evidence_files_removed = sweep_orphans(evidence_dir, &evidence_refs);
-        let attachment_files_removed = sweep_orphans(files_dir, &attachment_refs);
+        let evidence_dir = evidence_dir.to_path_buf();
+        let files_dir = files_dir.to_path_buf();
+        let evidence_files_removed = tokio::task::spawn_blocking(move || {
+            sweep_orphans(&evidence_dir, &evidence_refs, Duration::from_secs(3600))
+        })
+        .await
+        .unwrap_or(0);
+        let attachment_files_removed = tokio::task::spawn_blocking(move || {
+            sweep_orphans(&files_dir, &attachment_refs, Duration::from_secs(3600))
+        })
+        .await
+        .unwrap_or(0);
         Ok(GcReport {
             evidence_rows_removed: rows_removed,
             evidence_files_removed,
@@ -287,11 +391,15 @@ impl SqliteStore {
     }
 }
 
-/// 删除目录中不被引用、且不是临时文件的文件；返回删除数量。
-fn sweep_orphans(dir: &Path, referenced: &[String]) -> usize {
+/// 删除目录中不被引用、且符合内容寻址文件命名（64 位十六进制）的孤儿文件；返回删除数量。
+///
+/// - 跳过所有 `.tmp` 开头的临时文件（正在写入的内容寻址临时文件永远不删）；
+/// - 跳过最近 `min_age` 内新建的文件（避免误删并发写入/刚开始落盘的文件）。
+fn sweep_orphans(dir: &Path, referenced: &[String], min_age: Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
+    let now = SystemTime::now();
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -299,7 +407,19 @@ fn sweep_orphans(dir: &Path, referenced: &[String]) -> usize {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.ends_with(".tmp") || referenced.iter().any(|sha| sha == &name) {
+        if name.starts_with(".tmp") {
+            continue;
+        }
+        if name.len() != 64 || !name.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            continue;
+        }
+        if referenced.iter().any(|sha| sha == &name) {
+            continue;
+        }
+        if let Ok(metadata) = entry.metadata()
+            && let Ok(modified) = metadata.modified()
+            && now.duration_since(modified).unwrap_or_default() < min_age
+        {
             continue;
         }
         if std::fs::remove_file(&path).is_ok() {
@@ -325,6 +445,7 @@ impl SqliteStore {
             .await
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,225 +462,110 @@ mod tests {
         SqliteStore::new(db)
     }
 
-    fn input(session: &str, kind: &str, text: &str) -> NewEvidence {
+    async fn seed_session(store: &SqliteStore, id: &str, parent: Option<&str>) {
+        let id = id.to_string();
+        let parent = parent.map(str::to_string);
+        store
+            .db()
+            .run(move |conn| {
+                conn.execute(
+                    "INSERT INTO sessions(id, title, status, created_at, updated_at, parent_session_id)
+                     VALUES (?1, 't', 'active', '2026-01-01', '2026-01-01', ?2)",
+                    params![id, parent],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    fn input(session: &str, run: &str, tool: &str, text: &str) -> NewEvidence {
         NewEvidence {
             session_id: session.into(),
-            run_id: Some("r_1".into()),
-            tool_call_id: None,
-            kind: kind.into(),
+            run_id: Some(run.into()),
+            tool_call_id: Some(tool.into()),
+            node_key: None,
+            kind: "tool_output".into(),
             bytes: text.as_bytes().to_vec(),
             mime: Some("text/plain".into()),
-            meta_json: Some(serde_json::json!({ "test": true }).to_string()),
+            meta_json: Some(format!("{{\"url\":\"{text}\"}}")),
         }
     }
 
     #[tokio::test]
-    async fn evidence_is_content_addressed_and_written_atomically() {
-        let store = store();
+    async fn same_content_reuses_row_but_records_each_link() {
         let dir = tempfile::tempdir().unwrap();
-        let evidence_dir = dir.path().join("evidence");
-        let row = store
-            .write_evidence(&evidence_dir, input("s_1", "tool_output", "hello evidence"))
-            .await
-            .unwrap();
-        assert!(row.id.starts_with("ev_"));
-        assert_eq!(row.sha256.len(), 64);
-        assert_eq!(row.bytes, 14);
-        assert_eq!(row.ref_count, 1);
-
-        // 文件存在且内容一致，文件名就是 sha256
-        let file = evidence_dir.join(&row.sha256);
-        assert!(file.is_file());
-        assert_eq!(std::fs::read(&file).unwrap(), b"hello evidence");
-    }
-
-    #[tokio::test]
-    async fn identical_content_in_same_session_reuses_the_row() {
         let store = store();
-        let dir = tempfile::tempdir().unwrap();
-        let evidence_dir = dir.path().join("evidence");
-
+        seed_session(&store, "s_1", None).await;
         let first = store
-            .write_evidence(&evidence_dir, input("s_1", "tool_output", "same"))
+            .write_evidence(dir.path(), input("s_1", "r_1", "call_1", "same"))
             .await
             .unwrap();
         let second = store
-            .write_evidence(&evidence_dir, input("s_1", "tool_output", "same"))
+            .write_evidence(dir.path(), input("s_1", "r_2", "call_2", "same"))
             .await
             .unwrap();
-        assert_eq!(first.id, second.id, "同会话同内容同类型应复用");
-        assert_eq!(second.ref_count, 2);
+        assert_eq!(first.id, second.id, "内容去重应复用主表行");
+        assert_eq!(store.all_evidence_shas().await.unwrap().len(), 1);
 
-        // 不同类型要分开存（验收证据 vs 工具输出）
-        let third = store
-            .write_evidence(&evidence_dir, input("s_1", "test", "same"))
-            .await
-            .unwrap();
-        assert_ne!(third.id, first.id);
-        // 不同会话也分开
-        let other_session = store
-            .write_evidence(&evidence_dir, input("s_2", "tool_output", "same"))
-            .await
-            .unwrap();
-        assert_ne!(other_session.id, first.id);
+        let r1 = store.evidence_ids_for_run("r_1").await.unwrap();
+        let r2 = store.evidence_ids_for_run("r_2").await.unwrap();
+        assert_eq!(r1, vec![first.id.clone()]);
+        assert_eq!(r2, vec![first.id.clone()], "跨 run 相同内容也能查到关联");
     }
 
     #[tokio::test]
-    async fn evidence_ids_for_run_are_ordered_and_filtered() {
-        let store = store();
+    async fn evidence_for_session_covers_child_sessions() {
         let dir = tempfile::tempdir().unwrap();
-        let evidence_dir = dir.path().join("evidence");
-        let first = store
-            .write_evidence(&evidence_dir, input("s_1", "tool_output", "one"))
-            .await
-            .unwrap();
-        let second = store
-            .write_evidence(&evidence_dir, input("s_1", "test", "two"))
-            .await
-            .unwrap();
-
-        let ids = store.evidence_ids_for_run("r_1").await.unwrap();
-        assert_eq!(ids.len(), 2);
-        assert!(ids.contains(&first.id) && ids.contains(&second.id));
-        assert!(
-            store
-                .evidence_ids_for_run("r_other")
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        let rows = store.evidence_for_session("s_1").await.unwrap();
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].created_at.len() >= 20);
-    }
-
-    #[tokio::test]
-    async fn attach_tool_evidence_links_the_tool_call() {
         let store = store();
-        let dir = tempfile::tempdir().unwrap();
-        let evidence_dir = dir.path().join("evidence");
+        seed_session(&store, "root", None).await;
+        seed_session(&store, "child", Some("root")).await;
         let row = store
-            .write_evidence(&evidence_dir, input("s_1", "tool_output", "linked"))
+            .write_evidence(dir.path(), input("child", "r_sub", "call_1", "from-child"))
             .await
             .unwrap();
+        let list = store.evidence_for_session("root").await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, row.id);
+        assert!(store.evidence_in_session_tree("root", &row.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn gc_removes_only_unlinked_old_rows_and_spares_recent_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store();
+        seed_session(&store, "s_1", None).await;
+        let row = store
+            .write_evidence(dir.path(), input("s_1", "r_1", "call_1", "keep"))
+            .await
+            .unwrap();
+        // 无关联的旧行
         store
-            .record_tool_call(
-                "call_1",
-                "s_1",
-                Some("r_1"),
-                "bash",
-                "{}",
-                "medium",
-                "ok",
-                Some(5),
-            )
-            .await
-            .unwrap();
-        store.attach_tool_evidence("call_1", &row.id).await.unwrap();
-
-        let linked: Option<String> = store
             .db()
             .run(|conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT evidence_id FROM tool_calls WHERE id = 'call_1'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .optional()?)
+                conn.execute(
+                    "INSERT INTO evidence(id, session_id, kind, sha256, path, bytes, mime, created_at)
+                     VALUES ('ev_orphan', 's_1', 'tool_output', 'orphansha', 'p', 1, 'text', '2020-01-01T00:00:00Z')",
+                    [],
+                )?;
+                Ok(())
             })
             .await
             .unwrap();
-        assert_eq!(linked.as_deref(), Some(row.id.as_str()));
-    }
-
-    #[tokio::test]
-    async fn gc_storage_removes_orphans_and_keeps_referenced_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = crate::Db::open(&dir.path().join("gc.db")).unwrap();
-        db.run_sync(|conn| {
-            crate::migrations::apply(conn)?;
-            Ok(())
-        })
-        .unwrap();
-        let store = SqliteStore::new(db);
-        let evidence_dir = dir.path().join("evidence");
-        let files_dir = dir.path().join("files");
-        std::fs::create_dir_all(&files_dir).unwrap();
-
-        store.create_session("s_1", None, None).await.unwrap();
-        let row = store
-            .write_evidence(
-                &evidence_dir,
-                NewEvidence {
-                    session_id: "s_1".into(),
-                    run_id: None,
-                    tool_call_id: None,
-                    kind: "tool_output".into(),
-                    bytes: b"data-1".to_vec(),
-                    mime: None,
-                    meta_json: None,
-                },
-            )
-            .await
-            .unwrap();
-        // 一个被附件引用的文件（挂在另一个会话上）+ 一个孤儿文件
-        std::fs::write(files_dir.join("kept-sha"), b"kept").unwrap();
-        std::fs::write(files_dir.join("orphan-sha"), b"orphan").unwrap();
-        std::fs::write(evidence_dir.join("orphan-ev"), b"orphan").unwrap();
-        store.create_session("s_2", None, None).await.unwrap();
-        store
-            .insert_attachment(crate::NewAttachment {
-                id: "att_2".into(),
-                session_id: "s_2".into(),
-                sha256: "kept-sha".into(),
-                bytes: 4,
-                mime: "text/plain".into(),
-                name: "kept.txt".into(),
-            })
-            .await
-            .unwrap();
-        store
-            .insert_attachment(crate::NewAttachment {
-                id: "att_1".into(),
-                session_id: "s_1".into(),
-                sha256: "orphan-sha".into(),
-                bytes: 4,
-                mime: "text/plain".into(),
-                name: "a.txt".into(),
-            })
-            .await
-            .unwrap();
-
-        // 删掉 s_1：它的附件行一并删除、证据 ref_count 递减到 0；给一个未来 cutoff 让它过期
-        store.delete_session("s_1").await.unwrap();
-        let future = wc_core::clock::format_ms(wc_core::clock::now_ms() + 1_000);
+        // 正在写入的临时文件（刚建，且 .tmp 前缀）绝不能被删
+        let temp = dir.path().join(".tmp-9999-w_test");
+        std::fs::write(&temp, b"in progress").unwrap();
         let report = store
-            .gc_storage(&evidence_dir, &files_dir, &future)
+            .gc_storage(dir.path(), dir.path(), "2026-01-01T00:00:00Z")
             .await
             .unwrap();
-        assert!(report.evidence_rows_removed >= 1, "{report:?}");
-        assert!(report.evidence_files_removed >= 2, "{report:?}");
-        assert_eq!(
-            report.attachment_files_removed, 1,
-            "只删孤儿附件文件: {report:?}"
-        );
-        assert!(store.all_evidence_shas().await.unwrap().is_empty());
-        assert!(!evidence_dir.join(&row.sha256).exists());
-        assert!(!evidence_dir.join("orphan-ev").exists());
-        assert!(!files_dir.join("orphan-sha").exists());
+        assert_eq!(report.evidence_rows_removed, 1);
+        assert!(store.get_evidence("ev_orphan").await.unwrap().is_none(), "无关联旧行应被回收");
+        assert!(store.get_evidence(&row.id).await.unwrap().is_some(), "有 link 的证据行保留");
+        assert!(temp.exists(), "临时文件不得被清理");
         assert!(
-            files_dir.join("kept-sha").exists(),
-            "被附件引用的文件不能删"
+            dir.path().join(&row.sha256).exists(),
+            "被引用内容文件保留"
         );
-
-        // 保留期内的（未过期）证据行不删
-        let past = wc_core::clock::format_ms(1);
-        let report = store
-            .gc_storage(&evidence_dir, &files_dir, &past)
-            .await
-            .unwrap();
-        assert_eq!(report.evidence_rows_removed, 0);
     }
 }

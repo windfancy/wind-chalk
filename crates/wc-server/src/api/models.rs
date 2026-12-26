@@ -97,6 +97,25 @@ pub async fn delete_profile(
     Ok(Json(json!({ "deleted": true })))
 }
 
+/// `DELETE /api/model-profiles/{id}/cascade`：解绑所有角色/会话引用并删除 profile。
+pub async fn delete_profile_cascade(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<Value>, HttpError> {
+    let deleted = state
+        .store
+        .delete_profile_cascade(id)
+        .await
+        .map_err(HttpError::from)?;
+    if !deleted {
+        return Err(HttpError(ApiError::new(
+            ErrorCode::NotFound,
+            format!("profile 不存在: {id}"),
+        )));
+    }
+    Ok(Json(json!({ "deleted": true, "unbound": true })))
+}
+
 /// `POST /api/model-profiles/{id}/test`
 pub async fn test_profile(
     State(state): State<Arc<AppState>>,
@@ -505,10 +524,11 @@ const PRESET_KEYS: &[&str] = &[
     "escalation.enabled",
     "escalation.target",
     "planning.enabled",
-    "planning.max_loops",
-    "planning.goal_eval_enabled",
     "memory.candidate_ttl_days",
     "memory.recall_min_score",
+    "memory.auto_extract",
+    "memory.scope_isolated_recall",
+    "memory.planner_experience_tokens",
     "context.compaction.percent",
 ];
 
@@ -536,6 +556,9 @@ fn preset_patch(id: &str) -> Option<Vec<(String, Value)>> {
                 ("escalation.enabled", json!(false)),
                 ("escalation.target", json!("pause")),
                 ("memory.candidate_ttl_days", json!(14)),
+                ("memory.auto_extract", json!(false)),
+                ("memory.scope_isolated_recall", json!(true)),
+                ("memory.planner_experience_tokens", json!(200)),
             ];
             Some(
                 PRESET_KEYS
@@ -566,7 +589,7 @@ pub async fn list_presets() -> Json<Value> {
         (
             "strict_security",
             "严格安全",
-            "工具风险上限 low；Turbo 关闭；目标范围外直接拒绝；审批超时 300s；循环重复 2 次直接失败；候选记忆 14 天过期",
+            "工具风险上限 low；Turbo 关闭；目标范围外直接拒绝；审批超时 300s；循环重复 2 次直接失败；候选记忆 14 天过期；关闭自动经验抽取、按授权范围隔离召回、规划经验预算 200 tokens",
         ),
     ];
     let presets: Vec<Value> = defs
@@ -666,6 +689,7 @@ pub async fn catalog_models(State(_state): State<Arc<AppState>>) -> Json<Value> 
                     "input_per_million": price.input_per_million,
                     "output_per_million": price.output_per_million,
                     "cache_read_per_million": price.cache_read_per_million,
+                    "cache_write_per_million": price.cache_write_per_million,
                 })),
             })
         })

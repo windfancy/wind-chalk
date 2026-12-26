@@ -63,10 +63,16 @@ impl Db {
     {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let mut guard = conn
-                .lock()
-                .map_err(|_| StoreError::Sqlite("连接锁中毒（前一次操作 panic）".into()))?;
-            action(&mut guard)
+            // 连接锁被前一次 panic 毒化时自动恢复（不永久挂库）。
+            let mut guard = match conn.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    tracing::warn!("数据库连接锁曾被 panic 毒化，已恢复继续使用");
+                    conn.clear_poison();
+                    poisoned.into_inner()
+                }
+            };
+            run_guarded(&mut guard, action)
         })
         .await
         .map_err(|error| StoreError::Sqlite(format!("阻塞任务失败: {error}")))?
@@ -87,11 +93,36 @@ impl Db {
     where
         F: FnOnce(&mut Connection) -> Result<T>,
     {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| StoreError::Sqlite("连接锁中毒（前一次操作 panic）".into()))?;
-        action(&mut guard)
+        let mut guard = match self.conn.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                tracing::warn!("数据库连接锁曾被 panic 毒化，已恢复继续使用");
+                self.conn.clear_poison();
+                poisoned.into_inner()
+            }
+        };
+        run_guarded(&mut guard, action)
+    }
+}
+
+/// 执行闭包并隔离 panic：闭包 panic 时回滚未提交事务并转成 `StoreError`，
+/// 避免一次 panic 永久毒化全局连接。
+fn run_guarded<F, T>(conn: &mut Connection, action: F) -> Result<T>
+where
+    F: FnOnce(&mut Connection) -> Result<T>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| action(conn))) {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_string()))
+                .unwrap_or_else(|| "未知 panic".to_string());
+            let _ = conn.execute_batch("ROLLBACK");
+            tracing::error!(panic = %detail, "数据库操作闭包 panic 已隔离并回滚");
+            Err(StoreError::Sqlite(format!("数据库操作异常终止: {detail}")))
+        }
     }
 }
 

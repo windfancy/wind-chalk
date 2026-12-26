@@ -45,6 +45,9 @@ pub struct McpServerEntry {
     /// 请求头具体值（`skip_serializing`，仅供 probe 重连使用）。
     #[serde(skip_serializing)]
     pub headers: BTreeMap<String, String>,
+    /// 子进程环境变量（`skip_serializing`，仅供 probe 重连使用，不向前端暴露值）。
+    #[serde(skip_serializing)]
+    pub env: BTreeMap<String, String>,
     pub risk: String,
     pub enabled: bool,
     pub source: String,
@@ -165,6 +168,24 @@ pub fn load_active(paths: &Paths, cwd: Option<&Path>) -> Vec<CliTool> {
         .collect()
 }
 
+/// 读取指定 scope/name 的现有配置（更新时保留未显式传入的字段）。
+pub fn existing_spec(
+    paths: &Paths,
+    cwd: Option<&Path>,
+    scope: &str,
+    name: &str,
+) -> Option<CliToolSpec> {
+    let path = match scope {
+        "global" => global_cli_file(paths),
+        "project" => project_cli_file(cwd?),
+        _ => return None,
+    };
+    read_specs(&path)
+        .ok()?
+        .into_iter()
+        .find(|spec| spec.name == name)
+}
+
 /// 保存/更新一条 CLI-tool 配置。
 pub fn save(
     paths: &Paths,
@@ -191,7 +212,7 @@ pub fn save(
     }
     let text =
         serde_json::to_string_pretty(&specs).map_err(|error| format!("序列化失败: {error}"))?;
-    std::fs::write(&path, text).map_err(|error| format!("写入失败: {error}"))?;
+    crate::prompts::write_atomic(&path, &text)?;
     Ok(path)
 }
 
@@ -215,7 +236,7 @@ pub fn delete(paths: &Paths, cwd: Option<&Path>, scope: &str, name: &str) -> Res
     }
     let text =
         serde_json::to_string_pretty(&specs).map_err(|error| format!("序列化失败: {error}"))?;
-    std::fs::write(&path, text).map_err(|error| format!("写入失败: {error}"))?;
+    crate::prompts::write_atomic(&path, &text)?;
     Ok(true)
 }
 
@@ -310,6 +331,7 @@ pub fn mcp_servers(paths: &Paths, cwd: Option<&Path>) -> (Vec<McpServerEntry>, V
                 args: entry.config.args,
                 header_names,
                 headers: entry.config.headers,
+                env: entry.config.env,
                 source: entry.source,
                 path: entry.path,
                 active: entry.active,

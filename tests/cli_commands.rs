@@ -131,11 +131,21 @@ fn export_import_and_gc_commands_round_trip() {
     // gc：孤儿文件被清掉，被证据引用的文件保留
     let evidence_dir = paths.evidence_dir.clone();
     std::fs::create_dir_all(&evidence_dir).unwrap();
-    std::fs::write(evidence_dir.join("orphan-sha"), b"orphan").unwrap();
+    let orphan_name = "a".repeat(64);
+    let orphan_path = evidence_dir.join(&orphan_name);
+    std::fs::write(&orphan_path, b"orphan").unwrap();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&orphan_path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(old_time))
+        .unwrap();
     let row = runtime()
         .block_on(store.write_evidence(
             &evidence_dir,
             wc_store::NewEvidence {
+                node_key: None,
                 session_id: "s_cli".into(),
                 run_id: None,
                 tool_call_id: None,
@@ -149,7 +159,7 @@ fn export_import_and_gc_commands_round_trip() {
     let message = serve::gc_command(&target_common).unwrap();
     assert!(message.contains("gc evidence_rows="), "{message}");
     assert!(
-        !evidence_dir.join("orphan-sha").exists(),
+        !orphan_path.exists(),
         "孤儿文件应被删除"
     );
     assert!(

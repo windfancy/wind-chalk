@@ -180,6 +180,9 @@ impl TargetEndpoint {
     }
 }
 
+/// 可在运行期热更新的共享目标范围（Gate 与所有 ToolEnv 共用同一实例）。
+pub type SharedTargetScope = std::sync::Arc<std::sync::RwLock<TargetScope>>;
+
 /// 解析后的目标范围。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TargetScope {
@@ -226,6 +229,26 @@ impl TargetScope {
         self.rules.iter().any(|rule| rule.matches_host(&host))
     }
 
+    /// 网段（`base` 已按 `mask` 网络地址归零）是否与范围规则有交集。
+    ///
+    /// 用于「掩码资产」与目标范围的匹配：资产是网段时，只要范围里有落在该网段内的
+    /// 单 IP 规则、或与之重叠的 CIDR 规则，就视为在授权范围内。
+    pub fn allows_network(&self, base: u32, mask: u32) -> bool {
+        self.rules.iter().any(|rule| match rule {
+            TargetRule::Any(_) => true,
+            TargetRule::Exact { host, .. } => host
+                .parse::<Ipv4Addr>()
+                .map(|ip| (u32::from(ip) & mask) == base)
+                .unwrap_or(false),
+            TargetRule::WildcardSuffix { .. } => false,
+            TargetRule::Cidr {
+                base: rule_base,
+                mask: rule_mask,
+                ..
+            } => (rule_base & mask) == base || (base & rule_mask) == *rule_base,
+        })
+    }
+
     /// 目标端点是否完整满足范围规则（含 scheme / 端口 / 路径前缀 / 方法）。
     pub fn allows_endpoint(&self, endpoint: &TargetEndpoint) -> bool {
         self.rules.iter().any(|rule| rule.allows(endpoint))
@@ -254,7 +277,10 @@ impl TargetScope {
             if self.allows_endpoint(&endpoint) {
                 continue;
             }
-            let host_covered = self.rules.iter().any(|rule| rule.matches_host(&endpoint.host));
+            let host_covered = self
+                .rules
+                .iter()
+                .any(|rule| rule.matches_host(&endpoint.host));
             let label = if host_covered {
                 endpoint.describe()
             } else {
@@ -287,6 +313,32 @@ impl TargetScope {
     }
 }
 
+/// 会话授权键用的目标标识：首个 URL/host 端点的 `scheme://host:port`（无端点返回 None）。
+///
+/// 让网络类工具的 AllowSession 只授权“该工具 + 该目标”，不扩成整个工具的全局放行。
+pub fn scope_identity(args: &Value) -> Option<String> {
+    let endpoint = collect_endpoints(args, true).into_iter().next()?;
+    let host = endpoint.host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let scheme = endpoint
+        .scheme
+        .clone()
+        .unwrap_or_else(|| "tcp".to_string())
+        .to_ascii_lowercase();
+    let port = endpoint
+        .port
+        .or_else(|| endpoint.default_port())
+        .unwrap_or(0);
+    let base_path = endpoint
+        .path
+        .as_deref()
+        .map(|path| path.trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    Some(format!("{scheme}://{host}:{port}{base_path}"))
+}
+
 fn is_file_or_prompt_tool(tool: &str) -> bool {
     matches!(
         tool,
@@ -300,7 +352,10 @@ fn parse_entry(raw: &str) -> Result<TargetRule, String> {
         return Err("target_scope 里不能有空条目".to_string());
     }
     let (methods, rest) = split_methods(&entry);
-    let base_constraints = ScopeConstraints { methods, ..ScopeConstraints::default() };
+    let base_constraints = ScopeConstraints {
+        methods,
+        ..ScopeConstraints::default()
+    };
 
     if rest == "*" {
         return Ok(TargetRule::Any(base_constraints));
@@ -314,13 +369,17 @@ fn parse_entry(raw: &str) -> Result<TargetRule, String> {
             Some((prefix, port)) => (prefix, Some(port)),
             None => (suffix, None),
         };
-        let prefix: u32 = prefix_text.parse().map_err(|_| {
-            format!("target_scope 的 CIDR 非法（CIDR 后不能带路径）：{raw}")
-        })?;
+        let prefix: u32 = prefix_text
+            .parse()
+            .map_err(|_| format!("target_scope 的 CIDR 非法（CIDR 后不能带路径）：{raw}"))?;
         if prefix > 32 {
             return Err(format!("target_scope 的 CIDR 前缀超出范围（0–32）：{raw}"));
         }
-        let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+        let mask = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
         let mut constraints = base_constraints;
         if let Some(port_text) = port_text {
             let port: u16 = port_text
@@ -390,13 +449,14 @@ fn split_methods(entry: &str) -> (Vec<String>, &str) {
         return (Vec::new(), entry);
     }
     let parts: Vec<&str> = head.split(',').collect();
-    if parts.is_empty() || !parts.iter().all(|part| METHODS.contains(&part.to_ascii_uppercase().as_str())) {
+    if parts.is_empty()
+        || !parts
+            .iter()
+            .all(|part| METHODS.contains(&part.to_ascii_uppercase().as_str()))
+    {
         return (Vec::new(), entry);
     }
-    let mut methods: Vec<String> = parts
-        .iter()
-        .map(|part| part.to_ascii_uppercase())
-        .collect();
+    let mut methods: Vec<String> = parts.iter().map(|part| part.to_ascii_uppercase()).collect();
     methods.sort();
     methods.dedup();
     (methods, tail)
@@ -525,6 +585,7 @@ fn collect_endpoints_recursive(
                     let mut endpoint = if matches!(
                         key_lower.as_str(),
                         "url" | "uri" | "endpoint" | "link" | "callback" | "webhook" | "base_url"
+                        | "baseline_url"
                     ) {
                         endpoint_from_url(text)
                     } else if matches!(
@@ -618,7 +679,11 @@ fn endpoint_from_field(text: &str) -> Option<TargetEndpoint> {
                 .unwrap_or("")
                 .to_string();
             rest = &rest[..index];
-            if path.is_empty() || path == "/" { None } else { Some(path) }
+            if path.is_empty() || path == "/" {
+                None
+            } else {
+                Some(path)
+            }
         }
         Some(index) => {
             rest = &rest[..index];
@@ -669,6 +734,41 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn network_overlap_matches_host_and_cidr_rules() {
+        let host_scope = TargetScope::parse_entries(&["192.168.1.16".to_string()]).unwrap();
+        let mask24 = wc_core::net::mask_for(24);
+        let base_192 = u32::from("192.168.1.0".parse::<Ipv4Addr>().unwrap());
+        assert!(
+            host_scope.allows_network(base_192, mask24),
+            "网段 192.168.1.0/24 包含范围单 IP 192.168.1.16，应视为范围内"
+        );
+        let other = u32::from("192.168.2.0".parse::<Ipv4Addr>().unwrap());
+        assert!(!host_scope.allows_network(other, mask24));
+
+        let cidr_scope = TargetScope::parse_entries(&["10.0.0.0/8".to_string()]).unwrap();
+        // 更具体的 /16 在 /8 内
+        assert!(cidr_scope.allows_network(
+            u32::from("10.1.0.0".parse::<Ipv4Addr>().unwrap()),
+            wc_core::net::mask_for(16)
+        ));
+        // 更宽的 /16 覆盖 10.0.0.0/8 的起点 → 也相交（10.0.0.0/8 落在 10.0.0.0/16 内）
+        assert!(cidr_scope.allows_network(
+            u32::from("10.0.0.0".parse::<Ipv4Addr>().unwrap()),
+            wc_core::net::mask_for(16)
+        ));
+        // 不相交网段 → false
+        assert!(!cidr_scope.allows_network(
+            u32::from("11.0.0.0".parse::<Ipv4Addr>().unwrap()),
+            wc_core::net::mask_for(16)
+        ));
+
+        let any = TargetScope::parse_entries(&["*".to_string()]).unwrap();
+        assert!(any.allows_network(base_192, mask24));
+        let empty = TargetScope::empty();
+        assert!(!empty.allows_network(base_192, mask24));
+    }
+
+    #[test]
     fn parses_and_matches_hosts_wildcards_and_cidr() {
         let scope = TargetScope::parse_entries(&[
             "example.com".to_string(),
@@ -704,7 +804,11 @@ mod tests {
             "10.0.0.0/8:8080".to_string(),
         ])
         .unwrap();
-        let ep = |scheme: Option<&str>, host: &str, port: Option<u16>, path: Option<&str>, method: Option<&str>| {
+        let ep = |scheme: Option<&str>,
+                  host: &str,
+                  port: Option<u16>,
+                  path: Option<&str>,
+                  method: Option<&str>| {
             TargetEndpoint {
                 scheme: scheme.map(str::to_string),
                 host: host.into(),
@@ -713,14 +817,62 @@ mod tests {
                 method: method.map(str::to_string),
             }
         };
-        assert!(scope.allows_endpoint(&ep(Some("https"), "example.com", Some(8443), Some("/api/v1"), Some("GET"))));
-        assert!(scope.allows_endpoint(&ep(Some("https"), "example.com", Some(8443), Some("/api"), None)));
-        assert!(!scope.allows_endpoint(&ep(Some("http"), "example.com", Some(8443), Some("/api/v1"), None)));
-        assert!(!scope.allows_endpoint(&ep(Some("https"), "example.com", Some(443), Some("/api/v1"), None)));
-        assert!(!scope.allows_endpoint(&ep(Some("https"), "example.com", Some(8443), Some("/other"), None)));
-        assert!(scope.allows_endpoint(&ep(Some("https"), "internal.test", Some(443), Some("/admin/panel"), Some("POST"))));
-        assert!(!scope.allows_endpoint(&ep(Some("https"), "internal.test", Some(443), Some("/admin/panel"), Some("DELETE"))));
-        assert!(!scope.allows_endpoint(&ep(Some("https"), "internal.test", Some(443), Some("/public"), Some("GET"))));
+        assert!(scope.allows_endpoint(&ep(
+            Some("https"),
+            "example.com",
+            Some(8443),
+            Some("/api/v1"),
+            Some("GET")
+        )));
+        assert!(scope.allows_endpoint(&ep(
+            Some("https"),
+            "example.com",
+            Some(8443),
+            Some("/api"),
+            None
+        )));
+        assert!(!scope.allows_endpoint(&ep(
+            Some("http"),
+            "example.com",
+            Some(8443),
+            Some("/api/v1"),
+            None
+        )));
+        assert!(!scope.allows_endpoint(&ep(
+            Some("https"),
+            "example.com",
+            Some(443),
+            Some("/api/v1"),
+            None
+        )));
+        assert!(!scope.allows_endpoint(&ep(
+            Some("https"),
+            "example.com",
+            Some(8443),
+            Some("/other"),
+            None
+        )));
+        assert!(scope.allows_endpoint(&ep(
+            Some("https"),
+            "internal.test",
+            Some(443),
+            Some("/admin/panel"),
+            Some("POST")
+        )));
+        assert!(!scope.allows_endpoint(&ep(
+            Some("https"),
+            "internal.test",
+            Some(443),
+            Some("/admin/panel"),
+            Some("DELETE")
+        )));
+        assert!(!scope.allows_endpoint(&ep(
+            Some("https"),
+            "internal.test",
+            Some(443),
+            Some("/public"),
+            Some("GET")
+        )));
         assert!(scope.allows_endpoint(&ep(None, "10.1.2.3", Some(8080), None, None)));
         assert!(!scope.allows_endpoint(&ep(None, "10.1.2.3", Some(80), None, None)));
         // allows_host 只看 host，兼容旧调用

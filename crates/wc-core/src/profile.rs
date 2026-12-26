@@ -155,9 +155,71 @@ impl Timeouts {
     pub fn local_default() -> Self {
         Self {
             connect_s: 5,
-            first_byte_s: 300,
-            total_s: 1800,
+            first_byte_s: 120,
+            total_s: 300,
         }
+    }
+}
+
+/// 每 1M token 的计价单价（profile 级覆盖内置目录价）。
+///
+/// 口径：`input_cache_miss` = 输入未命中缓存，`input_cache_hit` = 输入缓存命中，
+/// `cache_write` = 缓存写入，`output` = 输出。任一价格未填时该项按 0 计；
+/// `input_cache_miss` 与 `output` 都填了才视为「已定价」，否则走内置目录或显示「未定价」。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pricing {
+    #[serde(default = "default_currency")]
+    pub currency: String,
+    #[serde(default)]
+    pub input_cache_hit: Option<f64>,
+    #[serde(default)]
+    pub input_cache_miss: Option<f64>,
+    #[serde(default)]
+    pub cache_write: Option<f64>,
+    #[serde(default)]
+    pub output: Option<f64>,
+}
+
+fn default_currency() -> String {
+    "USD".to_string()
+}
+
+impl Default for Pricing {
+    fn default() -> Self {
+        Self {
+            currency: default_currency(),
+            input_cache_hit: None,
+            input_cache_miss: None,
+            cache_write: None,
+            output: None,
+        }
+    }
+}
+
+impl Pricing {
+    /// 是否具备完整计价所需的基础单价。
+    pub fn is_priced(&self) -> bool {
+        self.input_cache_miss.is_some() && self.output.is_some()
+    }
+
+    pub fn validate(&self) -> Vec<FieldProblem> {
+        let mut problems = Vec::new();
+        if self.currency.trim().is_empty() || self.currency.len() > 8 {
+            problems.push(FieldProblem::new("pricing.currency", "币种为 1–8 个字符"));
+        }
+        for (field, value) in [
+            ("pricing.input_cache_hit", self.input_cache_hit),
+            ("pricing.input_cache_miss", self.input_cache_miss),
+            ("pricing.cache_write", self.cache_write),
+            ("pricing.output", self.output),
+        ] {
+            if let Some(price) = value
+                && (!price.is_finite() || price < 0.0)
+            {
+                problems.push(FieldProblem::new(field, "单价必须为非负有限数"));
+            }
+        }
+        problems
     }
 }
 
@@ -197,6 +259,9 @@ pub struct ModelProfile {
     pub concurrency: Option<u32>,
     #[serde(default)]
     pub caps: Caps,
+    /// profile 级计价（每 1M token；`None` = 走内置目录或视为未定价）。
+    #[serde(default)]
+    pub pricing: Option<Pricing>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -321,6 +386,9 @@ pub fn validate_profile_with_min_window(
             "该 profile 的能力矩阵声明不支持 thinking（caps.thinking=none），请清空 thinking",
         ));
     }
+    if let Some(pricing) = &profile.pricing {
+        problems.extend(pricing.validate());
+    }
     if let Some(params) = profile.params.as_object()
         && let Some(num_ctx) = params.get("num_ctx").and_then(|value| value.as_u64())
         && let Some(max) = profile.model_max_context
@@ -393,6 +461,8 @@ pub struct ProfileInput {
     pub concurrency: Option<u32>,
     #[serde(default)]
     pub caps: Caps,
+    #[serde(default)]
+    pub pricing: Option<Pricing>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -423,6 +493,7 @@ impl ProfileInput {
             timeouts: self.timeouts,
             concurrency: self.concurrency,
             caps: self.caps.clone(),
+            pricing: self.pricing.clone(),
             enabled: self.enabled,
         }
     }
@@ -487,6 +558,7 @@ mod tests {
                 ..Caps::default()
             },
             enabled: true,
+            pricing: None,
         }
     }
 

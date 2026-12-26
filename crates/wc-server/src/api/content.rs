@@ -44,26 +44,45 @@ async fn list_prompt_resources(
         query.get("cwd").map(String::as_str),
         query.get("session_id").map(String::as_str),
     )?;
-    let resources: Vec<Value> = crate::prompts::list_all(
+    let mut resources_list = crate::prompts::list_all(
         &state.paths,
         cwd.as_deref(),
-        skills_enabled,
-        templates_enabled,
-    )
-    .into_iter()
-    .filter(|resource| resource.kind == kind)
-    .map(|resource| {
-        json!({
-            "name": resource.name,
-            "kind": resource.kind,
-            "description": resource.description,
-            "source": resource.source,
-            "path": resource.path,
-            "active": resource.active,
-            "trusted": resource.trusted,
+        true,
+        true,
+    );
+    let states = state
+        .store
+        .list_resource_states()
+        .await
+        .map_err(HttpError::from)?;
+    crate::prompts::apply_enabled_states(&mut resources_list, &states);
+    let resources: Vec<Value> = resources_list
+        .into_iter()
+        .filter(|resource| resource.kind == kind)
+        .map(|resource| {
+            let enabled = resource.enabled;
+            let active = resource.active
+                && if kind == "skill" {
+                    skills_enabled
+                } else {
+                    templates_enabled
+                };
+            json!({
+                "name": resource.name,
+                "kind": resource.kind,
+                "description": resource.description,
+                "source": resource.source,
+                "path": resource.path,
+                "active": active,
+                "trusted": resource.trusted,
+                "enabled": enabled,
+                "editable": resource.source != "builtin",
+                "intents": resource.intents,
+                "stages": resource.stages,
+                "tool_chain": resource.tool_chain,
+            })
         })
-    })
-    .collect();
+        .collect();
     Ok(Json(json!({
         "resources": resources,
         "cwd_trusted": cwd
@@ -184,6 +203,227 @@ pub async fn delete_prompt_template(
 ) -> Result<Json<Value>, HttpError> {
     delete_prompt_resource(&state, &name, &query, "template").await
 }
+
+/// 取一条提示资源的原始内容（内置技能来自编译进二进制的文档）。
+fn resource_content(resource: &crate::prompts::PromptResource) -> Option<String> {
+    if resource.source == "builtin" {
+        return crate::prompts::BUILTIN_SKILL_DOCS
+            .iter()
+            .find(|(name, _)| *name == resource.name)
+            .map(|(_, content)| (*content).to_string());
+    }
+    std::fs::read_to_string(&resource.path).ok()
+}
+
+/// `GET /api/skills/{name}?scope=&cwd=` / `GET /api/prompt-templates/{name}`：查看资源正文与元数据。
+async fn get_prompt_resource(
+    state: &Arc<AppState>,
+    name: &str,
+    query: &HashMap<String, String>,
+    kind: &str,
+) -> Result<Json<Value>, HttpError> {
+    let cwd = prompts_cwd(query.get("cwd").map(String::as_str), None)?;
+    let scope = query.get("scope").map(String::as_str);
+    let mut resources = crate::prompts::list_all(&state.paths, cwd.as_deref(), true, true);
+    let states = state
+        .store
+        .list_resource_states()
+        .await
+        .map_err(HttpError::from)?;
+    crate::prompts::apply_enabled_states(&mut resources, &states);
+    let resource = resources
+        .into_iter()
+        .find(|resource| {
+            resource.kind == kind
+                && resource.name == name
+                && scope.is_none_or(|scope| resource.source == scope)
+        })
+        .ok_or_else(|| {
+            HttpError::new(
+                ErrorCode::NotFound,
+                format!("提示资源不存在: {name}"),
+            )
+        })?;
+    let content = resource_content(&resource).unwrap_or_default();
+    let enabled = resource.enabled;
+    let trusted = resource.trusted;
+    let source = resource.source.clone();
+    let path = resource.path.clone();
+    Ok(Json(json!({
+        "resource": {
+            "name": resource.name,
+            "kind": resource.kind,
+            "description": resource.description,
+            "source": source,
+            "path": path,
+            "active": resource.active,
+            "trusted": trusted,
+            "enabled": enabled,
+            "editable": resource.source != "builtin",
+            "intents": resource.intents,
+            "stages": resource.stages,
+            "tool_chain": resource.tool_chain,
+            "content": content,
+        }
+    })))
+}
+
+/// `GET /api/skills/{name}`
+pub async fn get_skill(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, HttpError> {
+    get_prompt_resource(&state, &name, &query, "skill").await
+}
+
+/// `GET /api/prompt-templates/{name}`
+pub async fn get_prompt_template(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, HttpError> {
+    get_prompt_resource(&state, &name, &query, "template").await
+}
+
+/// `PUT /api/skills/{name}` / `PUT /api/prompt-templates/{name}`：修改手动资源正文。
+#[derive(Debug, Deserialize)]
+pub struct UpdatePromptBody {
+    pub content: String,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+async fn update_prompt_resource(
+    state: &Arc<AppState>,
+    name: &str,
+    body: UpdatePromptBody,
+    kind: &str,
+) -> Result<Json<Value>, HttpError> {
+    let scope = body.scope.as_deref().unwrap_or("global");
+    let cwd = prompts_cwd(body.cwd.as_deref(), None)?;
+    // 内置资源只读（编译进二进制），只能启停。
+    let exists_builtin = crate::prompts::list_all(&state.paths, cwd.as_deref(), true, true)
+        .into_iter()
+        .any(|resource| resource.kind == kind && resource.name == name && resource.source == "builtin");
+    if exists_builtin && scope == "builtin" {
+        return Err(HttpError::new(
+            ErrorCode::Validation,
+            "内置资源不可修改，只能启用/停用",
+        ));
+    }
+    let path = crate::prompts::save_resource(
+        &state.paths,
+        cwd.as_deref(),
+        kind,
+        scope,
+        name,
+        &body.content,
+    )
+    .map_err(|message| HttpError::new(ErrorCode::Validation, message))?;
+    Ok(Json(json!({ "saved": true, "path": path.to_string_lossy() })))
+}
+
+/// `PUT /api/skills/{name}`
+pub async fn update_skill(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(body): Json<UpdatePromptBody>,
+) -> Result<Json<Value>, HttpError> {
+    update_prompt_resource(&state, &name, body, "skill").await
+}
+
+/// `PUT /api/prompt-templates/{name}`
+pub async fn update_prompt_template(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(body): Json<UpdatePromptBody>,
+) -> Result<Json<Value>, HttpError> {
+    update_prompt_resource(&state, &name, body, "template").await
+}
+
+/// `PUT /api/skills/{name}/enabled` / `PUT /api/prompt-templates/{name}/enabled` 请求体。
+#[derive(Debug, Deserialize)]
+pub struct PromptEnabledBody {
+    pub enabled: bool,
+    /// `builtin` / `global` / `project`；省略时按 name 唯一匹配推断。
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+async fn set_prompt_resource_enabled(
+    state: &Arc<AppState>,
+    name: &str,
+    body: PromptEnabledBody,
+    kind: &str,
+) -> Result<Json<Value>, HttpError> {
+    let cwd = prompts_cwd(body.cwd.as_deref(), None)?;
+    let resources = crate::prompts::list_all(&state.paths, cwd.as_deref(), true, true);
+    let matches: Vec<crate::prompts::PromptResource> = resources
+        .into_iter()
+        .filter(|resource| {
+            resource.kind == kind
+                && resource.name == name
+                && body
+                    .scope
+                    .as_deref()
+                    .is_none_or(|scope| resource.source == scope)
+        })
+        .collect();
+    let resource = match matches.len() {
+        0 => {
+            return Err(HttpError::new(
+                ErrorCode::NotFound,
+                format!("提示资源不存在: {name}"),
+            ));
+        }
+        1 => matches[0].clone(),
+        _ => {
+            return Err(HttpError::new(
+                ErrorCode::Validation,
+                format!("同名资源存在于多个作用域（{}），请指定 scope", matches
+                    .iter()
+                    .map(|item| item.source.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" / ")),
+            ));
+        }
+    };
+    state
+        .store
+        .set_resource_state(&resource.source, kind, name, body.enabled)
+        .await
+        .map_err(HttpError::from)?;
+    Ok(Json(json!({
+        "name": name,
+        "kind": kind,
+        "scope": resource.source,
+        "enabled": body.enabled,
+    })))
+}
+
+/// `PUT /api/skills/{name}/enabled`
+pub async fn set_skill_enabled(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(body): Json<PromptEnabledBody>,
+) -> Result<Json<Value>, HttpError> {
+    set_prompt_resource_enabled(&state, &name, body, "skill").await
+}
+
+/// `PUT /api/prompt-templates/{name}/enabled`
+pub async fn set_prompt_template_enabled(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(body): Json<PromptEnabledBody>,
+) -> Result<Json<Value>, HttpError> {
+    set_prompt_resource_enabled(&state, &name, body, "template").await
+}
+
 // ---------------------------------------------------------------- 附件（§5.7）与日志尾部
 
 /// 附件大小上限（10 MiB）。

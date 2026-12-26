@@ -321,13 +321,13 @@ mod platform {
         Foundation::{CloseHandle, HANDLE},
         Storage::FileSystem::{ReadFile, WriteFile},
         System::{
-            Console::{ClosePseudoConsole, CreatePseudoConsole, COORD, HPCON},
+            Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON},
             Pipes::CreatePipe,
             Threading::{
-                CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-                InitializeProcThreadAttributeList, ProcThreadAttributePseudoConsole,
-                TerminateProcess, UpdateProcThreadAttribute, EXTENDED_STARTUPINFO_PRESENT,
-                PROCESS_INFORMATION, STARTUPINFOEXW,
+                CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+                GetExitCodeProcess, InitializeProcThreadAttributeList, PROCESS_INFORMATION,
+                ProcThreadAttributePseudoConsole, STARTUPINFOEXW, TerminateProcess,
+                UpdateProcThreadAttribute,
             },
         },
     };
@@ -336,6 +336,8 @@ mod platform {
         process: HANDLE,
         hpc: HPCON,
         closed: Mutex<bool>,
+        /// 进程树 Job Object：close/Drop 时杀整棵子树。
+        job: Option<crate::tools::job_object::JobGuard>,
     }
 
     unsafe impl Send for PtyChild {}
@@ -358,9 +360,10 @@ mod platform {
             let mut in_w: HANDLE = std::ptr::null_mut();
             let mut out_r: HANDLE = std::ptr::null_mut();
             let mut out_w: HANDLE = std::ptr::null_mut();
-            if unsafe { CreatePipe(&mut in_r, &mut in_w, std::ptr::null(), 0) == 0
-                || CreatePipe(&mut out_r, &mut out_w, std::ptr::null(), 0) == 0 }
-            {
+            if unsafe {
+                CreatePipe(&mut in_r, &mut in_w, std::ptr::null(), 0) == 0
+                    || CreatePipe(&mut out_r, &mut out_w, std::ptr::null(), 0) == 0
+            } {
                 close_handle(in_r);
                 close_handle(in_w);
                 close_handle(out_r);
@@ -368,7 +371,8 @@ mod platform {
                 return Err("创建 PTY 管道失败".into());
             }
             let mut hpc: HPCON = 0;
-            if unsafe { CreatePseudoConsole(COORD { X: 120, Y: 30 }, in_r, out_w, 0, &mut hpc) } != 0
+            if unsafe { CreatePseudoConsole(COORD { X: 120, Y: 30 }, in_r, out_w, 0, &mut hpc) }
+                != 0
             {
                 close_handle(in_r);
                 close_handle(in_w);
@@ -381,7 +385,9 @@ mod platform {
             close_handle(out_w);
 
             let mut attr_size: usize = 0;
-            unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size) };
+            unsafe {
+                InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size)
+            };
             let mut attr_mem = vec![0u64; attr_size / 8 + 1];
             let attr_ptr = attr_mem.as_mut_ptr() as *mut c_void;
             if unsafe { InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) } == 0 {
@@ -453,7 +459,13 @@ mod platform {
                 let mut buf = [0u8; 4096];
                 let mut read = 0u32;
                 while unsafe {
-                    ReadFile(out_r, buf.as_mut_ptr(), buf.len() as u32, &mut read, std::ptr::null_mut())
+                    ReadFile(
+                        out_r,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        &mut read,
+                        std::ptr::null_mut(),
+                    )
                 } != 0
                     && read > 0
                 {
@@ -480,10 +492,12 @@ mod platform {
                 }
                 close_handle(in_w);
             });
+            let job = crate::tools::job_object::JobGuard::from_handle(pi.hProcess);
             Ok(Self {
                 process: pi.hProcess,
                 hpc,
                 closed: Mutex::new(false),
+                job,
             })
         }
 
@@ -498,6 +512,9 @@ mod platform {
                 return;
             }
             *closed = true;
+            if let Some(job) = &self.job {
+                job.terminate();
+            }
             unsafe {
                 TerminateProcess(self.process, 1);
                 ClosePseudoConsole(self.hpc);
@@ -535,7 +552,16 @@ mod platform {
         ) -> Result<Self, String> {
             let mut master = -1;
             let mut slave = -1;
-            if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null()) } != 0 {
+            if unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            } != 0
+            {
                 return Err("openpty 失败".into());
             }
             let cmd = CString::new(command).map_err(|_| "命令含 NUL 字节".to_string())?;
@@ -563,7 +589,10 @@ mod platform {
                     libc::close(master);
                     let sh = CString::new("sh").unwrap();
                     let flag = CString::new("-lc").unwrap();
-                    libc::execvp(sh.as_ptr(), [sh.as_ptr(), flag.as_ptr(), cmd.as_ptr(), std::ptr::null()].as_ptr());
+                    libc::execvp(
+                        sh.as_ptr(),
+                        [sh.as_ptr(), flag.as_ptr(), cmd.as_ptr(), std::ptr::null()].as_ptr(),
+                    );
                     libc::_exit(127);
                 }
             }

@@ -18,7 +18,12 @@ use crate::scope::ToolContext;
 use crate::target::{TargetEndpoint, TargetScope};
 
 const MAX_SCAN_TARGETS: usize = 1024;
-const MAX_SCAN_PORTS: usize = 1024;
+/// `port_scan` 允许的最大端口数：单个目标时支持 1–65535 全端口。
+const MAX_SCAN_PORTS: usize = 65_535;
+/// 单次 `port_scan` 的最大探测组合数（目标数 × 端口数），避免超大矩阵卡死任务队列。
+const MAX_SCAN_PROBES: usize = 2_000_000;
+/// 非全端口工具（存活/ UDP 探测）沿用的保守端口上限，避免一次展开数千端口。
+pub(crate) const LIMITED_PORT_SCAN_PORTS: usize = 1024;
 const BODY_PREVIEW: usize = 2000;
 
 fn schema(properties: Value, required: &[&str]) -> Value {
@@ -34,11 +39,15 @@ fn bad_args(message: impl Into<String>) -> ToolOutcome {
     ToolOutcome::failed(wc_core::ErrorCode::ToolArgs, message)
 }
 
-fn scope_of(ctx: &ToolContext) -> Option<TargetScope> {
+pub(crate) fn scope_of(ctx: &ToolContext) -> Option<TargetScope> {
     net::scope_from_env(ctx.env.as_deref())
 }
 
-fn check_endpoint(host: &str, port: Option<u16>, scope: Option<&TargetScope>) -> Result<(), String> {
+pub(crate) fn check_endpoint(
+    host: &str,
+    port: Option<u16>,
+    scope: Option<&TargetScope>,
+) -> Result<(), String> {
     let Some(scope) = scope.filter(|scope| !scope.is_empty()) else {
         return Ok(());
     };
@@ -56,7 +65,8 @@ fn check_endpoint(host: &str, port: Option<u16>, scope: Option<&TargetScope>) ->
     }
 }
 
-fn parse_port_spec(text: &str) -> Result<Vec<u16>, String> {
+/// 解析端口列表/范围（支持 `1-65535` 全端口，总端口数上限由 `max_ports` 决定）。
+pub(crate) fn parse_port_spec_limited(text: &str, max_ports: usize) -> Result<Vec<u16>, String> {
     let mut ports = BTreeSet::new();
     for part in text.split(',') {
         let part = part.trim();
@@ -66,29 +76,45 @@ fn parse_port_spec(text: &str) -> Result<Vec<u16>, String> {
         if let Some((start, end)) = part.split_once('-') {
             let start: u16 = start
                 .parse()
-                .map_err(|_| format!("端口范围非法: {part}"))?;
-            let end: u16 = end.parse().map_err(|_| format!("端口范围非法: {part}"))?;
-            if start == 0 || end < start || end - start > 1024 {
-                return Err(format!("端口范围非法或过大: {part}"));
+                .map_err(|_| format!("端口范围非法（应为 1–65535）: {part}"))?;
+            let end: u16 = end
+                .parse()
+                .map_err(|_| format!("端口范围非法（应为 1–65535）: {part}"))?;
+            if start == 0 || end < start {
+                return Err(format!(
+                    "端口范围非法（起点需 ≥1 且不大于终点）: {part}"
+                ));
             }
             for port in start..=end {
                 ports.insert(port);
             }
         } else {
-            let port: u16 = part.parse().map_err(|_| format!("端口非法: {part}"))?;
+            let port: u16 = part
+                .parse()
+                .map_err(|_| format!("端口非法（应为 1–65535）: {part}"))?;
             if port == 0 {
                 return Err("端口必须大于 0".into());
             }
             ports.insert(port);
         }
+        if ports.len() > max_ports {
+            return Err(format!(
+                "端口数量超出上限：最多 {max_ports} 个端口（当前写法 {part} 已超出）"
+            ));
+        }
     }
-    if ports.is_empty() || ports.len() > MAX_SCAN_PORTS {
-        return Err(format!("端口数量需在 1–{MAX_SCAN_PORTS} 之间"));
+    if ports.is_empty() {
+        return Err(format!("端口列表为空（需 1–{max_ports} 个端口）"));
     }
     Ok(ports.into_iter().collect())
 }
 
-fn expand_targets(spec: &str) -> Result<Vec<String>, String> {
+/// 通用端口解析：上限为 [`MAX_SCAN_PORTS`]（支持 `1-65535` 全端口）。
+pub(crate) fn parse_port_spec(text: &str) -> Result<Vec<u16>, String> {
+    parse_port_spec_limited(text, MAX_SCAN_PORTS)
+}
+
+pub(crate) fn expand_targets(spec: &str) -> Result<Vec<String>, String> {
     let spec = spec.trim();
     if spec.is_empty() {
         return Err("target 不能为空".into());
@@ -100,11 +126,17 @@ fn expand_targets(spec: &str) -> Result<Vec<String>, String> {
         if prefix > 32 {
             return Err(format!("CIDR 前缀超出范围: {spec}"));
         }
-        let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+        let mask = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
         let network = u32::from(ip) & mask;
         let size = (1u64 << (32 - prefix)) as usize;
         if size > MAX_SCAN_TARGETS {
-            return Err(format!("CIDR 展开超过 {MAX_SCAN_TARGETS} 个地址，请缩小范围"));
+            return Err(format!(
+                "CIDR 展开超过 {MAX_SCAN_TARGETS} 个地址，请缩小范围"
+            ));
         }
         return Ok((0..size)
             .map(|offset| IpAddr::V4(Ipv4Addr::from(network + offset as u32)).to_string())
@@ -140,13 +172,13 @@ impl Tool for PortScanTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "port_scan".into(),
-            description: "纯 Rust TCP connect 端口探测（支持 CIDR、端口范围、随机化与令牌桶限速），逐个校验授权范围。".into(),
+            description: "纯 Rust TCP connect 端口探测（支持 CIDR、1-65535 全端口范围、随机化与令牌桶限速），逐个校验授权范围。".into(),
             parameters: schema(
                 json!({
                     "target": { "type": "string", "description": "单 IP/主机名或 IPv4 CIDR" },
-                    "ports": { "type": "string", "description": "端口列表/范围，如 22,80,443 或 1-1024" },
-                    "rate": { "type": "integer", "description": "每秒探测数上限，默认 100" },
-                    "concurrency": { "type": "integer", "description": "并发上限，默认 16，最大 64" },
+                    "ports": { "type": "string", "description": "端口列表/范围，如 22,80,443、1-1024 或 1-65535 全端口（最多 65535 个端口）" },
+                    "rate": { "type": "integer", "description": "每秒探测数上限；缺省时小端口集 100/秒、超过 1024 个端口自动 5000/秒，最大 50000" },
+                    "concurrency": { "type": "integer", "description": "并发上限，默认 128，最大 512" },
                     "timeout_ms": { "type": "integer", "description": "单次 connect 超时毫秒，默认 800" }
                 }),
                 &["target", "ports"],
@@ -179,27 +211,50 @@ impl Tool for PortScanTool {
                 return ToolOutcome::failed(wc_core::ErrorCode::ScopeViolation, error);
             }
         }
+        // 目标 × 端口组合上限：防止一次全端口 × 大网段把任务队列撑爆。
+        let probes = targets.len().saturating_mul(ports.len());
+        if probes > MAX_SCAN_PROBES {
+            return bad_args(format!(
+                "探测组合过大：{} 个目标 × {} 个端口 = {probes}，最多 {MAX_SCAN_PROBES}；请缩小网段或端口范围",
+                targets.len(),
+                ports.len()
+            ));
+        }
+        // 缺省速率随端口规模自适应：小端口集保留 100/秒，超过 1024 个端口放宽到 5000/秒
+        // （全端口 65535 在 100/秒下要 10 分钟以上，模型会因此放弃内置工具改去写脚本）。
+        let default_rate = if ports.len() > LIMITED_PORT_SCAN_PORTS {
+            5000
+        } else {
+            100
+        };
         let rate = args
             .get("rate")
             .and_then(Value::as_u64)
-            .unwrap_or(100)
-            .clamp(1, 10_000) as f64;
+            .unwrap_or(default_rate)
+            .clamp(1, 50_000) as f64;
         let concurrency = args
             .get("concurrency")
             .and_then(Value::as_u64)
-            .unwrap_or(16)
-            .clamp(1, 64) as usize;
+            .unwrap_or(128)
+            .clamp(1, 512) as usize;
         let timeout = Duration::from_millis(
             args.get("timeout_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or(800)
                 .clamp(50, 10_000),
         );
-        let bucket = std::sync::Arc::new(tokio::sync::Mutex::new(TokenBucket::new(rate, rate.max(1.0))));
+        let bucket = std::sync::Arc::new(tokio::sync::Mutex::new(TokenBucket::new(
+            rate,
+            rate.max(1.0),
+        )));
         let seed = wc_core::clock::now_ms();
         let jobs: Vec<(String, u16)> = targets
             .iter()
-            .flat_map(|host| shuffled_ports(ports.clone(), seed).into_iter().map(move |port| (host.clone(), port)))
+            .flat_map(|host| {
+                shuffled_ports(ports.clone(), seed)
+                    .into_iter()
+                    .map(move |port| (host.clone(), port))
+            })
             .collect();
         let mut open = Vec::new();
         let mut errors = 0usize;
@@ -235,14 +290,19 @@ impl Tool for PortScanTool {
             .buffer_unordered(concurrency);
         while let Some(item) = stream.next().await {
             match item {
-                Some(Ok((host, port))) => open.push(json!({"host": host, "port": port, "state": "open"})),
+                Some(Ok((host, port))) => {
+                    open.push(json!({"host": host, "port": port, "state": "open"}))
+                }
                 Some(Err(())) => errors += 1,
                 None => return ToolOutcome::cancelled(),
             }
         }
         open.sort_by_key(|item| {
             (
-                item.get("host").and_then(Value::as_str).unwrap_or("").to_string(),
+                item.get("host")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
                 item.get("port").and_then(Value::as_u64).unwrap_or(0),
             )
         });
@@ -255,11 +315,17 @@ impl Tool for PortScanTool {
 
 // ---------------------------------------------------------------- service_fingerprint
 
-const PROBE_PORTS: &[u16] = &[21, 22, 25, 80, 110, 143, 443, 3306, 3389, 5432, 6379, 8080, 8443, 11211, 27017];
+const PROBE_PORTS: &[u16] = &[
+    21, 22, 25, 80, 110, 143, 443, 3306, 3389, 5432, 6379, 8080, 8443, 11211, 27017,
+];
 
 async fn banner_probe(host: &str, port: u16, timeout: Duration) -> String {
     let target = format!("{host}:{port}");
-    let Some(mut stream) = tokio::time::timeout(timeout, TcpStream::connect(&target)).await.ok().and_then(|r| r.ok()) else {
+    let Some(mut stream) = tokio::time::timeout(timeout, TcpStream::connect(&target))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+    else {
         return String::new();
     };
     let _ = stream.set_nodelay(true);
@@ -289,19 +355,45 @@ async fn banner_probe(host: &str, port: u16, timeout: Duration) -> String {
 
 fn classify_banner(banner: &str, port: u16) -> Option<&'static str> {
     let lower = banner.to_ascii_lowercase();
-    if lower.contains("ssh-") { return Some("SSH"); }
-    if lower.contains("http/") || lower.contains("server:") { return Some("HTTP"); }
-    if lower.contains("220 ") && lower.contains("ftp") { return Some("FTP"); }
-    if lower.contains("220 ") && lower.contains("smtp") { return Some("SMTP"); }
-    if lower.contains("+ok") { return Some("POP3"); }
-    if lower.contains("* ok") { return Some("IMAP"); }
-    if lower.contains("mysql") || lower.contains("mariadb") { return Some("MySQL"); }
-    if lower.contains("redis_version") { return Some("Redis"); }
-    if lower.contains("smb") { return Some("SMB"); }
-    if lower.contains("rdp") || port == 3389 { return Some("RDP"); }
-    if lower.contains("postgres") { return Some("PostgreSQL"); }
-    if lower.contains("mongodb") { return Some("MongoDB"); }
-    if lower.contains("memcached") { return Some("Memcached"); }
+    if lower.contains("ssh-") {
+        return Some("SSH");
+    }
+    if lower.contains("http/") || lower.contains("server:") {
+        return Some("HTTP");
+    }
+    if lower.contains("220 ") && lower.contains("ftp") {
+        return Some("FTP");
+    }
+    if lower.contains("220 ") && lower.contains("smtp") {
+        return Some("SMTP");
+    }
+    if lower.contains("+ok") {
+        return Some("POP3");
+    }
+    if lower.contains("* ok") {
+        return Some("IMAP");
+    }
+    if lower.contains("mysql") || lower.contains("mariadb") {
+        return Some("MySQL");
+    }
+    if lower.contains("redis_version") {
+        return Some("Redis");
+    }
+    if lower.contains("smb") {
+        return Some("SMB");
+    }
+    if lower.contains("rdp") || port == 3389 {
+        return Some("RDP");
+    }
+    if lower.contains("postgres") {
+        return Some("PostgreSQL");
+    }
+    if lower.contains("mongodb") {
+        return Some("MongoDB");
+    }
+    if lower.contains("memcached") {
+        return Some("Memcached");
+    }
     None
 }
 
@@ -393,9 +485,9 @@ impl Tool for ServiceFingerprintTool {
 // ---------------------------------------------------------------- subdomain_enumerate
 
 const SUBDOMAIN_WORDLIST: &[&str] = &[
-    "www", "api", "mail", "admin", "dev", "test", "staging", "prod", "portal", "app",
-    "cdn", "static", "assets", "auth", "sso", "login", "vpn", "ftp", "ssh", "git",
-    "docs", "wiki", "blog", "shop", "db", "mysql", "redis", "mq", "oauth", "callback",
+    "www", "api", "mail", "admin", "dev", "test", "staging", "prod", "portal", "app", "cdn",
+    "static", "assets", "auth", "sso", "login", "vpn", "ftp", "ssh", "git", "docs", "wiki", "blog",
+    "shop", "db", "mysql", "redis", "mq", "oauth", "callback",
 ];
 
 pub struct SubdomainEnumerateTool;
@@ -409,7 +501,8 @@ impl Tool for SubdomainEnumerateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "subdomain_enumerate".into(),
-            description: "被动证书透明度（crt.sh）+ 主动 DNS 字典枚举子域，结果按授权范围过滤并去重。".into(),
+            description:
+                "被动证书透明度（crt.sh）+ 主动 DNS 字典枚举子域，结果按授权范围过滤并去重。".into(),
             parameters: schema(
                 json!({
                     "domain": { "type": "string" },
@@ -472,7 +565,8 @@ impl Tool for SubdomainEnumerateTool {
                     for entry in entries {
                         if let Some(names) = entry.get("name_value").and_then(Value::as_str) {
                             for name in names.lines() {
-                                let name = name.trim().trim_start_matches("*.").to_ascii_lowercase();
+                                let name =
+                                    name.trim().trim_start_matches("*.").to_ascii_lowercase();
                                 if name.ends_with(&format!(".{domain}"))
                                     && check_endpoint(&name, None, scope.as_ref()).is_ok()
                                 {
@@ -498,7 +592,12 @@ impl Tool for SubdomainEnumerateTool {
                         .map(str::to_string)
                         .collect()
                 })
-                .unwrap_or_else(|| SUBDOMAIN_WORDLIST.iter().map(|word| word.to_string()).collect());
+                .unwrap_or_else(|| {
+                    SUBDOMAIN_WORDLIST
+                        .iter()
+                        .map(|word| word.to_string())
+                        .collect()
+                });
             let timeout = ctx.timeout.min(Duration::from_secs(3));
             let scope_ref = scope.as_ref();
             let mut stream = futures_util::stream::iter(words.into_iter().take(200))
@@ -548,7 +647,9 @@ impl Tool for WhoisAsnTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "whois_asn".into(),
-            description: "通过 RDAP 查询域名/IP 归属、注册商与网段信息（只读取公开 RDAP，校验授权范围）。".into(),
+            description:
+                "通过 RDAP 查询域名/IP 归属、注册商与网段信息（只读取公开 RDAP，校验授权范围）。"
+                    .into(),
             parameters: schema(
                 json!({
                     "target": { "type": "string", "description": "域名或 IP 地址" }
@@ -584,10 +685,11 @@ impl Tool for WhoisAsnTool {
         if url.is_empty() {
             return bad_args("RDAP 数据源未配置（tools.osint_sources.rdap）");
         }
-        let response = match net::http_request("GET", &url, &[], None, &cfg, &ctx.cancel, None).await {
-            Ok(response) => response,
-            Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, error),
-        };
+        let response =
+            match net::http_request("GET", &url, &[], None, &cfg, &ctx.cancel, None).await {
+                Ok(response) => response,
+                Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, error),
+            };
         if !(200..300).contains(&response.status) {
             return ToolOutcome::failed(
                 wc_core::ErrorCode::Internal,
@@ -596,7 +698,12 @@ impl Tool for WhoisAsnTool {
         }
         let parsed: Value = match serde_json::from_slice(&response.body) {
             Ok(value) => value,
-            Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, format!("RDAP 响应解析失败: {error}")),
+            Err(error) => {
+                return ToolOutcome::failed(
+                    wc_core::ErrorCode::Internal,
+                    format!("RDAP 响应解析失败: {error}"),
+                );
+            }
         };
         let entities = parsed
             .get("entities")
@@ -604,7 +711,11 @@ impl Tool for WhoisAsnTool {
             .map(|items| {
                 items
                     .iter()
-                    .filter_map(|item| item.get("handle").or_else(|| item.get("ldhName")).and_then(Value::as_str))
+                    .filter_map(|item| {
+                        item.get("handle")
+                            .or_else(|| item.get("ldhName"))
+                            .and_then(Value::as_str)
+                    })
                     .map(str::to_string)
                     .collect::<Vec<_>>()
             })
@@ -632,9 +743,24 @@ impl Tool for WhoisAsnTool {
 // ---------------------------------------------------------------- endpoint_probe
 
 const ENDPOINT_WORDLIST: &[&str] = &[
-    "/", "/admin", "/administrator", "/login", "/api", "/api/v1", "/robots.txt",
-    "/sitemap.xml", "/.env", "/.git/config", "/config.json", "/backup.sql", "/backup.zip",
-    "/phpinfo.php", "/test.php", "/swagger-ui.html", "/actuator/env", "/debug",
+    "/",
+    "/admin",
+    "/administrator",
+    "/login",
+    "/api",
+    "/api/v1",
+    "/robots.txt",
+    "/sitemap.xml",
+    "/.env",
+    "/.git/config",
+    "/config.json",
+    "/backup.sql",
+    "/backup.zip",
+    "/phpinfo.php",
+    "/test.php",
+    "/swagger-ui.html",
+    "/actuator/env",
+    "/debug",
 ];
 
 pub struct EndpointProbeTool;
@@ -684,7 +810,12 @@ impl Tool for EndpointProbeTool {
                     .map(str::to_string)
                     .collect()
             })
-            .unwrap_or_else(|| ENDPOINT_WORDLIST.iter().map(|item| item.to_string()).collect());
+            .unwrap_or_else(|| {
+                ENDPOINT_WORDLIST
+                    .iter()
+                    .map(|item| item.to_string())
+                    .collect()
+            });
         let status_filter: BTreeSet<u16> = args
             .get("status_filter")
             .and_then(Value::as_str)
@@ -694,11 +825,20 @@ impl Tool for EndpointProbeTool {
                     .collect()
             })
             .unwrap_or_else(|| [200, 204, 301, 302, 403, 401, 500].into_iter().collect());
-        let baseline = if let Some(baseline_url) = args.get("baseline_url").and_then(Value::as_str) {
-            net::http_request("GET", baseline_url, &[], None, &cfg, &ctx.cancel, scope.as_ref())
-                .await
-                .ok()
-                .map(|response| response.body_text())
+        let baseline = if let Some(baseline_url) = args.get("baseline_url").and_then(Value::as_str)
+        {
+            net::http_request(
+                "GET",
+                baseline_url,
+                &[],
+                None,
+                &cfg,
+                &ctx.cancel,
+                scope.as_ref(),
+            )
+            .await
+            .ok()
+            .map(|response| response.body_text())
         } else {
             None
         };
@@ -712,12 +852,22 @@ impl Tool for EndpointProbeTool {
                 hits.push(json!({"path": path, "error": error}));
                 continue;
             }
-            if let Ok(response) =
-                net::http_request("GET", &target_url, &[], None, &cfg, &ctx.cancel, scope.as_ref()).await
+            if let Ok(response) = net::http_request(
+                "GET",
+                &target_url,
+                &[],
+                None,
+                &cfg,
+                &ctx.cancel,
+                scope.as_ref(),
+            )
+            .await
                 && status_filter.contains(&response.status)
             {
                 let text = response.body_text();
-                let similarity = baseline.as_ref().map(|b| comparator::compare(b, &text).similarity);
+                let similarity = baseline
+                    .as_ref()
+                    .map(|b| comparator::compare(b, &text).similarity);
                 if similarity.is_some_and(|score| score > 0.98) {
                     continue; // 与基线几乎一致，视为动态统一响应
                 }
@@ -747,7 +897,8 @@ impl Tool for HeaderAuditTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "header_audit".into(),
-            description: "审计 HTTP 安全响应头（HSTS/CSP/XFO/CTO/Referrer-Policy/CORS）与信息泄露头。".into(),
+            description:
+                "审计 HTTP 安全响应头（HSTS/CSP/XFO/CTO/Referrer-Policy/CORS）与信息泄露头。".into(),
             parameters: schema(json!({"url": {"type": "string"}}), &["url"]),
         }
     }
@@ -762,10 +913,12 @@ impl Tool for HeaderAuditTool {
         };
         let cfg = crate::sec_tools::core::net_config_of(ctx);
         let scope = scope_of(ctx);
-        let response = match net::http_request("GET", url, &[], None, &cfg, &ctx.cancel, scope.as_ref()).await {
-            Ok(response) => response,
-            Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, error),
-        };
+        let response =
+            match net::http_request("GET", url, &[], None, &cfg, &ctx.cancel, scope.as_ref()).await
+            {
+                Ok(response) => response,
+                Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, error),
+            };
         let headers: std::collections::BTreeMap<String, String> = response
             .headers
             .iter()
@@ -868,7 +1021,9 @@ impl Tool for TlsAuditTool {
         let now = wc_core::clock::now_rfc3339();
         let today = now.get(..10).unwrap_or("");
         if !leaf.not_after.is_empty() && today > leaf.not_after.get(..10).unwrap_or("9999") {
-            findings.push(json!({"severity": "high", "issue": "证书已过期", "not_after": leaf.not_after}));
+            findings.push(
+                json!({"severity": "high", "issue": "证书已过期", "not_after": leaf.not_after}),
+            );
         }
         ToolOutcome::ok(
             json!({"host": host, "port": port, "chain_length": chain.len(), "leaf": leaf, "findings": findings})
@@ -904,7 +1059,8 @@ impl Tool for AuthzDiffTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "authz_diff".into(),
-            description: "匿名/低权/高权三视角请求同一资源并做动态清洗差分，输出疑似越权线索。".into(),
+            description: "匿名/低权/高权三视角请求同一资源并做动态清洗差分，输出疑似越权线索。"
+                .into(),
             parameters: schema(
                 json!({
                     "url": { "type": "string" },
@@ -927,7 +1083,10 @@ impl Tool for AuthzDiffTool {
         };
         let cfg = crate::sec_tools::core::net_config_of(ctx);
         let scope = scope_of(ctx);
-        let threshold = args.get("threshold").and_then(Value::as_f64).unwrap_or(0.98);
+        let threshold = args
+            .get("threshold")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.98);
         let views = [
             ("anonymous", headers_map(None)),
             ("low_priv", headers_map(args.get("low_priv_headers"))),
@@ -935,9 +1094,24 @@ impl Tool for AuthzDiffTool {
         ];
         let mut responses = Vec::new();
         for (name, headers) in views {
-            match net::http_request("GET", url, &headers, None, &cfg, &ctx.cancel, scope.as_ref()).await {
+            match net::http_request(
+                "GET",
+                url,
+                &headers,
+                None,
+                &cfg,
+                &ctx.cancel,
+                scope.as_ref(),
+            )
+            .await
+            {
                 Ok(response) => responses.push((name.to_string(), response)),
-                Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, format!("{name} 请求失败: {error}")),
+                Err(error) => {
+                    return ToolOutcome::failed(
+                        wc_core::ErrorCode::Internal,
+                        format!("{name} 请求失败: {error}"),
+                    );
+                }
             }
         }
         let high_text = responses[2].1.body_text();
@@ -1003,25 +1177,49 @@ impl Tool for RequestReplayTool {
             .unwrap_or("GET")
             .to_ascii_uppercase();
         let headers = headers_map(args.get("headers"));
-        let body = args.get("body").and_then(Value::as_str).map(|text| text.as_bytes().to_vec());
+        let body = args
+            .get("body")
+            .and_then(Value::as_str)
+            .map(|text| text.as_bytes().to_vec());
         let cfg = crate::sec_tools::core::net_config_of(ctx);
         let scope = scope_of(ctx);
-        let response = match net::http_request(&method, url, &headers, body, &cfg, &ctx.cancel, scope.as_ref()).await {
+        let response = match net::http_request(
+            &method,
+            url,
+            &headers,
+            body,
+            &cfg,
+            &ctx.cancel,
+            scope.as_ref(),
+        )
+        .await
+        {
             Ok(response) => response,
             Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, error),
         };
         let text = response.body_text();
-        let baseline = if let Some(baseline_body) = args.get("baseline_body").and_then(Value::as_str) {
-            Some(baseline_body.to_string())
-        } else if let Some(baseline_url) = args.get("baseline_url").and_then(Value::as_str) {
-            net::http_request("GET", baseline_url, &[], None, &cfg, &ctx.cancel, scope.as_ref())
+        let baseline =
+            if let Some(baseline_body) = args.get("baseline_body").and_then(Value::as_str) {
+                Some(baseline_body.to_string())
+            } else if let Some(baseline_url) = args.get("baseline_url").and_then(Value::as_str) {
+                net::http_request(
+                    "GET",
+                    baseline_url,
+                    &[],
+                    None,
+                    &cfg,
+                    &ctx.cancel,
+                    scope.as_ref(),
+                )
                 .await
                 .ok()
                 .map(|response| response.body_text())
-        } else {
-            None
-        };
-        let diff = baseline.as_ref().map(|baseline| comparator::compare(baseline, &text));
+            } else {
+                None
+            };
+        let diff = baseline
+            .as_ref()
+            .map(|baseline| comparator::compare(baseline, &text));
         ToolOutcome::ok(
             json!({
                 "url": response.final_url,
@@ -1059,9 +1257,35 @@ mod tests {
         assert_eq!(parse_port_spec("22,80,443").unwrap(), vec![22, 80, 443]);
         assert_eq!(parse_port_spec("80-82").unwrap(), vec![80, 81, 82]);
         assert!(parse_port_spec("0").is_err());
-        assert!(parse_port_spec("1-5000").is_err());
+        assert_eq!(parse_port_spec("1-5000").unwrap().len(), 5000);
+        assert_eq!(parse_port_spec("1-65535").unwrap().len(), 65535);
+        assert!(parse_port_spec("0-10").is_err());
+        assert!(parse_port_spec("100-90").is_err());
+        assert!(parse_port_spec("65536").is_err());
+        assert!(
+            parse_port_spec_limited("1-5000", LIMITED_PORT_SCAN_PORTS).is_err(),
+            "保守工具仍受 1024 端口上限约束"
+        );
         assert_eq!(expand_targets("10.0.0.0/30").unwrap().len(), 4);
         assert!(expand_targets("10.0.0.0/8").is_err());
+    }
+
+    #[tokio::test]
+    async fn port_scan_rejects_oversized_target_port_matrix_with_clear_error() {
+        let ctx = ToolContext::new(std::path::Path::new("."));
+        let outcome = PortScanTool
+            .call(
+                &ctx,
+                json!({ "target": "10.0.0.0/22", "ports": "1-65535" }),
+            )
+            .await;
+        assert_eq!(outcome.status, crate::registry::ToolStatus::Failed);
+        assert!(
+            outcome.output.contains("探测组合过大"),
+            "超限应给出组合上限提示: {}",
+            outcome.output
+        );
+        assert_eq!(outcome.error_code, Some(wc_core::ErrorCode::ToolArgs));
     }
 
     #[test]
@@ -1080,7 +1304,10 @@ mod tests {
     fn banner_classification() {
         assert_eq!(classify_banner("SSH-2.0-OpenSSH_9.2", 22), Some("SSH"));
         assert_eq!(classify_banner("HTTP/1.1 200 OK", 80), Some("HTTP"));
-        assert_eq!(classify_banner("# Server\r\nredis_version:7.0", 6379), Some("Redis"));
+        assert_eq!(
+            classify_banner("# Server\r\nredis_version:7.0", 6379),
+            Some("Redis")
+        );
         assert_eq!(classify_banner("garbage", 9999), None);
     }
 }

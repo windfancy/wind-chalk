@@ -23,6 +23,8 @@ pub struct ToolContext {
     pub cancel: CancellationToken,
     /// 服务层注入的数据/治理能力（单测可注入内存实现）。
     pub env: Option<Arc<dyn ToolEnv>>,
+    /// 会话产物输出目录（工作空间内 `sessions/<session_id>/`）；`write` 相对路径默认落这里。
+    pub output_dir: Option<std::path::PathBuf>,
 }
 
 impl fmt::Debug for ToolContext {
@@ -46,6 +48,7 @@ impl ToolContext {
             timeout: Duration::from_secs(120),
             cancel: CancellationToken::new(),
             env: None,
+            output_dir: None,
         }
     }
 
@@ -66,6 +69,11 @@ impl ToolContext {
 
     pub fn with_env(mut self, env: Arc<dyn ToolEnv>) -> Self {
         self.env = Some(env);
+        self
+    }
+
+    pub fn with_output_dir(mut self, output_dir: Option<std::path::PathBuf>) -> Self {
+        self.output_dir = output_dir;
         self
     }
 

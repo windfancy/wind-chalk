@@ -11,6 +11,8 @@ pub struct CallStats {
     pub model: String,
     pub is_local: bool,
     pub usage: Usage,
+    /// profile 级自定义计价。
+    pub pricing: Option<wc_core::profile::Pricing>,
     /// 降级过程中被跳过/失败的 profile 名。
     pub fallbacks: Vec<String>,
 }
@@ -24,6 +26,7 @@ impl CallStats {
             model: meta.model.clone(),
             is_local: meta.is_local,
             usage: meta.usage,
+            pricing: meta.pricing.clone(),
             fallbacks: meta.fallbacks.clone(),
         }
     }
@@ -50,6 +53,7 @@ impl CallStats {
                 "input": self.usage.input,
                 "output": self.usage.output,
                 "cache_read": self.usage.cache_read,
+                "cache_creation": self.usage.cache_creation,
             },
             "status": if self.degraded() { "fallback" } else { "ok" },
             "fallbacks": self.fallbacks,
@@ -72,8 +76,10 @@ mod tests {
                 input: 100,
                 output: 20,
                 cache_read: 0,
+                cache_creation: 0,
             },
             fallbacks: vec!["pro".into()],
+            pricing: None,
         };
         assert!(stats.degraded());
         assert_eq!(stats.total_tokens(), 120);
@@ -94,6 +100,7 @@ mod tests {
             is_local: true,
             usage: Usage::default(),
             fallbacks: vec![],
+            pricing: None,
         };
         assert!(!stats.degraded());
         assert_eq!(stats.to_event_payload(None)["status"], "ok");

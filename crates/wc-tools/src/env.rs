@@ -13,6 +13,8 @@ pub struct NetConfig {
     pub ct_template: String,
     pub rdap_template: String,
     pub dns_resolver: String,
+    /// 仅单次请求可用的选项：跳过 HTTPS 证书校验（默认 false；http_fetch 的 insecure 参数）。
+    pub insecure_tls: bool,
 }
 
 impl Default for NetConfig {
@@ -40,6 +42,7 @@ impl Default for NetConfig {
                 .and_then(Value::as_str)
                 .unwrap_or("1.1.1.1:53")
                 .to_string(),
+            insecure_tls: false,
         }
     }
 }

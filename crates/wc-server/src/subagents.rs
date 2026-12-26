@@ -518,9 +518,9 @@ pub(crate) async fn spawn_subagent(
                 },
             )
             .await;
-        // 回写白板任务：done → review（提交验收）；失败/取消 → failed
+        // 回写白板任务：done → done（执行完成）；失败/取消 → failed
         let board_status = if final_status == "done" {
-            "review"
+            "done"
         } else {
             "failed"
         };
@@ -754,7 +754,8 @@ async fn run_child(
             .await
             .unwrap_or(None),
         Some(ctx),
-    );
+    )
+    .await;
     let completion = match tokio::time::timeout(
         Duration::from_secs(args.timeout_seconds.unwrap_or(600) + 60),
         rx,
@@ -1336,11 +1337,29 @@ pub async fn get_subagent(
         .into_iter()
         .filter(|finding| row.task_id.is_some() && finding.task_id == row.task_id)
         .collect::<Vec<_>>();
-    let messages = state
+    let rows = state
         .store
         .history(&row.child_session_id, 60)
         .await
         .unwrap_or_default();
+    // 与 `/api/sessions/{id}/messages` 同一数据形状：content 解析为对象（而非原始 content_json 字符串）。
+    let messages: Vec<Value> = rows
+        .into_iter()
+        .map(|message| {
+            let content = wc_agent::MessageContent::from_json(&message.content_json);
+            json!({
+                "id": message.id,
+                "channel_seq": message.channel_seq,
+                "run_id": message.run_id,
+                "role": message.role,
+                "content": content,
+                "provider": message.provider,
+                "model": message.model,
+                "agent_role": message.agent_role,
+                "created_at": message.created_at,
+            })
+        })
+        .collect();
     Ok(Json(json!({
         "subagent": row,
         "findings": findings,

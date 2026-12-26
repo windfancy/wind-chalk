@@ -112,6 +112,19 @@ impl MemoryKind {
         }
     }
 
+    /// 召回打分的类型权重：工作规则/约定优先，事实次之，实体图最后（与 rank 的“注入顺序”一致）。
+    pub fn weight(self) -> i64 {
+        match self {
+            Self::Habit => 6,
+            Self::Convention => 5,
+            Self::Experience => 4,
+            Self::Fact => 3,
+            Self::Entity => 2,
+            Self::Relation => 1,
+            Self::SessionSummary | Self::DailySummary => 0,
+        }
+    }
+
     /// 注入顺序：工作规则在前，实体图最后（参考材料不是指令）。
     pub fn rank(self) -> usize {
         Self::ALL
@@ -214,6 +227,18 @@ pub struct MemoryEntry {
     /// `candidate` / `accepted` / `rejected`
     #[serde(default = "default_status")]
     pub status: String,
+    /// 锚定资产 id（对应全局资产库 `assets.id`）。
+    #[serde(default)]
+    pub asset_ids: Vec<String>,
+    /// 锚定证据 id（对应 `evidence.id`）。
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
+    /// 授权范围标签（如资产组 id 排序拼接；空 = 全局经验）。
+    #[serde(default)]
+    pub scope_key: String,
+    /// 经验有效期（`YYYY-MM-DD`；空 = 长期有效）。
+    #[serde(default)]
+    pub valid_until: Option<String>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -240,6 +265,10 @@ impl MemoryEntry {
             aliases: Vec::new(),
             relation: None,
             status: "candidate".to_string(),
+            asset_ids: Vec::new(),
+            evidence_ids: Vec::new(),
+            scope_key: String::new(),
+            valid_until: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -266,9 +295,23 @@ impl MemoryEntry {
         }
     }
 
-    /// 注入/去重用的正文（实体图用 body，其余用 text）。
+    /// 注入/去重用的正文（实体图用 body，其余用 text；带资产/证据/范围锚点）。
     pub fn recall_line(&self) -> String {
-        self.body().replace('\n', " / ")
+        let mut line = self.body().replace('\n', " / ");
+        let mut anchors = Vec::new();
+        if !self.asset_ids.is_empty() {
+            anchors.push(format!("资产 {}", self.asset_ids.join(",")));
+        }
+        if !self.evidence_ids.is_empty() {
+            anchors.push(format!("证据 {}", self.evidence_ids.join(",")));
+        }
+        if !self.scope_key.is_empty() {
+            anchors.push(format!("范围 {}", self.scope_key));
+        }
+        if !anchors.is_empty() {
+            line.push_str(&format!("【{}】", anchors.join(" · ")));
+        }
+        line
     }
 }
 
@@ -286,6 +329,18 @@ pub enum LongTermOp {
         aliases: Vec<String>,
         #[serde(default)]
         relation: Option<Relation>,
+        /// 可选：关联资产 id（来自本会话授权资产清单，不得臆造）。
+        #[serde(default)]
+        asset_ids: Vec<String>,
+        /// 可选：支撑证据 id（来自本次运行证据，不得臆造）。
+        #[serde(default)]
+        evidence_ids: Vec<String>,
+        /// 可选：授权范围标签（留空 = 全局通用经验）。
+        #[serde(default)]
+        scope_key: Option<String>,
+        /// 可选：经验有效期 `YYYY-MM-DD`。
+        #[serde(default)]
+        valid_until: Option<String>,
     },
     Update {
         id: String,
@@ -486,6 +541,88 @@ pub fn recall_block(entries: &[MemoryEntry], budget_tokens: usize) -> (String, u
     (out, used)
 }
 
+/// planner 背景注入的标题（经验层，不含资产事实）。
+pub const EXPERIENCE_HEADER: &str =
+    "## 相关经验记忆（只作参考；结构化事实以探索图为准，与当前授权范围冲突时以当前要求为准）\n";
+
+/// 经验是否已过期：`valid_until`（`YYYY-MM-DD`）早于当天即过期；空 = 长期有效。
+pub fn is_expired(entry: &MemoryEntry, today: &str) -> bool {
+    let Some(until) = entry
+        .valid_until
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return false;
+    };
+    let until: String = until.chars().take(10).collect();
+    let today: String = today.chars().take(10).collect();
+    !until.is_empty() && until < today
+}
+
+/// 按授权范围过滤经验层记忆；`isolated=true` 时严格排除其他范围的条目（空 scope_key 视为全局经验）。
+/// 已过期的经验（`valid_until` 早于当天）一律不召回。
+pub fn filter_experience_for_scope(
+    entries: Vec<MemoryEntry>,
+    scope_key: &str,
+    isolated: bool,
+) -> Vec<MemoryEntry> {
+    let today = wc_core::clock::local_day_string();
+    filter_experience_at(entries, scope_key, isolated, &today)
+}
+
+/// 同 [`filter_experience_for_scope`]，但用给定日期判断过期（便于测试与按日批处理）。
+pub fn filter_experience_at(
+    entries: Vec<MemoryEntry>,
+    scope_key: &str,
+    isolated: bool,
+    today: &str,
+) -> Vec<MemoryEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            entry.scope == MemoryScope::LongTerm
+                && matches!(
+                    entry.kind,
+                    MemoryKind::Experience | MemoryKind::Convention | MemoryKind::Habit
+                )
+                && !is_expired(entry, today)
+                && (!isolated
+                    || scope_key.is_empty()
+                    || entry.scope_key.is_empty()
+                    || entry.scope_key == scope_key)
+        })
+        .collect()
+}
+
+/// 经验记忆注入块（planner 用），返回 `(块文本, 用了几条)`。
+pub fn experience_block(entries: &[MemoryEntry], budget_tokens: usize) -> (String, usize) {
+    if entries.is_empty() || budget_tokens == 0 {
+        return (String::new(), 0);
+    }
+    let header_tokens = estimate_text_tokens(EXPERIENCE_HEADER);
+    if header_tokens >= budget_tokens {
+        return (String::new(), 0);
+    }
+    let mut out = String::from(EXPERIENCE_HEADER);
+    let mut used = 0usize;
+    let mut spent = header_tokens;
+    for entry in entries {
+        let line = format!("- {}\n", entry.recall_line());
+        let cost = estimate_text_tokens(&line);
+        if spent + cost > budget_tokens {
+            break;
+        }
+        out.push_str(&line);
+        spent += cost;
+        used += 1;
+    }
+    if used == 0 {
+        return (String::new(), 0);
+    }
+    (out, used)
+}
+
 /// 召回排序：L1 会话摘要 → L2 日摘要 → L3 长期（按 kind rank，越靠前越像工作规则）。
 pub fn order_for_recall(mut entries: Vec<MemoryEntry>) -> Vec<MemoryEntry> {
     entries.sort_by_key(|entry| {
@@ -562,13 +699,14 @@ fn day_number(text: &str) -> Option<i64> {
 /// 长期条目召回打分：关键词命中（正文/实体与别名）+ 时间衰减 + 类型权重。
 ///
 /// 分值 = 正文命中×100 + 实体/别名命中×200 + 时间衰减 0–99 + 类型权重 0–6。
+/// 返回 `(keyword, total)`：`keyword == 0` 表示无任何关键词命中（不能仅凭时间衰减过线）。
 /// 同一查询下分值确定，便于单测与审计。
 fn long_term_score(
     entry: &MemoryEntry,
     tokens: &[String],
     now_day: Option<i64>,
     opts: &RecallOptions,
-) -> i64 {
+) -> (i64, i64) {
     let text_lower = entry.text.to_lowercase();
     let entity_lower = format!(
         "{} {}",
@@ -592,8 +730,8 @@ fn long_term_score(
         }
         _ => 0,
     };
-    let kind_bonus = (entry.kind.rank() as i64).min(6);
-    keyword + recency + kind_bonus
+    let kind_bonus = entry.kind.weight();
+    (keyword, keyword + recency + kind_bonus)
 }
 
 /// 召回排序（0.2.0）：本会话 L1 与最近 L2 **必带**（保底），长期 L3 按相关度打分排序、
@@ -615,8 +753,9 @@ pub fn rank_for_recall(
         match entry.scope {
             MemoryScope::Session | MemoryScope::Daily => pinned.push(entry),
             MemoryScope::LongTerm => {
-                let score = long_term_score(&entry, &tokens, now_day, opts);
-                if opts.min_score > 0 && score < opts.min_score {
+                let (keyword, score) = long_term_score(&entry, &tokens, now_day, opts);
+                // min_score 开启时要求「有关键词命中 且 总分达标」：纯时间衰减不能让无关条目过线。
+                if opts.min_score > 0 && (keyword == 0 || score < opts.min_score) {
                     continue;
                 }
                 long_term.push((score, entry));
@@ -711,6 +850,39 @@ pub fn render_session_patch(patch: &SessionPatch) -> String {
     parts.join("；")
 }
 
+/// 字段级合并 L1 会话摘要：`目标`/`结论` 非空时覆盖对应段，`决定`/`待解` 追加去重；
+/// 新抽取只给部分字段时旧字段不会被静默抹掉。
+pub fn merge_summary_parts(existing: &str, incoming: &str) -> String {
+    let incoming = incoming.trim();
+    if existing.trim().is_empty() {
+        return incoming.to_string();
+    }
+    if incoming.is_empty() {
+        return existing.trim().to_string();
+    }
+    let mut parts: Vec<String> = existing
+        .split('；')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    for item in incoming
+        .split('；')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        let replace_prefix = item.starts_with("目标：") || item.starts_with("结论：");
+        if replace_prefix {
+            let prefix = &item[..item.find('：').unwrap_or(0) + '：'.len_utf8()];
+            parts.retain(|part| !part.starts_with(prefix));
+            parts.push(item.to_string());
+        } else if !parts.iter().any(|part| part == item) {
+            parts.push(item.to_string());
+        }
+    }
+    parts.join("；")
+}
+
 /// 把 L2 补丁渲染成若干行（每行带前缀，便于按行去重合并）。
 pub fn render_daily_patch(patch: &DailyPatch) -> String {
     let mut lines: Vec<String> = Vec::new();
@@ -751,13 +923,14 @@ pub fn merge_lines(existing: &str, incoming: &str) -> String {
     lines.join("\n")
 }
 
-/// memory 角色的系统提示。
-pub const MEMORY_SYSTEM_PROMPT: &str = "你是记忆抽取器。根据这次运行的记录，输出一个 JSON 对象（不要任何其它文字）：\n\
-{\"long_term\":[{\"op\":\"add\",\"text\":\"可复用的事实\",\"kind\":\"fact|convention|habit|experience|entity|relation\",\"entity\":\"可选：实体名\",\"aliases\":[\"别名\"],\"relation\":{\"predicate\":\"关系\",\"object\":\"对象\"}}],\n \"session\":{\"goal\":\"本次目标\",\"outcome\":\"结论\",\"decisions\":[\"做的决定\"],\"open_questions\":[\"未解问题\"]},\n \"daily\":{\"highlights\":[\"今日要点\"],\"decisions\":[\"今日决定\"],\"carried_forward\":[\"待续\"]},\n \"skip\":[{\"what\":\"没记的内容\",\"reason\":\"为什么\"}]}\n\
+/// memory 角色的系统提示（方案 B：L3 仅存可复用经验，资产/端点/CVE/证据等结构化事实归探索图）。
+pub const MEMORY_SYSTEM_PROMPT: &str = "你是安全测试经验抽取器。输入是本次运行的结构化事实、结论与授权范围，输出一个 JSON 对象（不要任何其它文字）：\n\
+{\"long_term\":[{\"op\":\"add\",\"text\":\"可复用的经验/策略/约定\",\"kind\":\"experience|convention|habit\",\"asset_ids\":[\"仅填输入中出现过的资产 id\"],\"evidence_ids\":[\"仅填输入中出现过的证据 id\"],\"scope_key\":\"输入给定的授权范围标签，留空表示通用\"}],\n \"session\":{\"goal\":\"本次目标\",\"outcome\":\"结论\",\"decisions\":[\"做的决定\"],\"open_questions\":[\"未解问题\"]},\n \"daily\":{\"highlights\":[\"今日要点\"],\"decisions\":[\"今日决定\"],\"carried_forward\":[\"待续\"]},\n \"skip\":[{\"what\":\"没记的内容\",\"reason\":\"为什么\"}]}\n\
 规则：\n\
-1. long_term 只写以后还能复用的稳定事实（约定/偏好/经验/事实/实体/关系），最多 3 条；不要把一次性的执行细节写成长期事实，不要写猜测。\n\
-2. long_term 里还可以用 {\"op\":\"update\",\"id\":\"mem_xxx\",\"text\":\"新正文\"} 或 {\"op\":\"delete\",\"id\":\"mem_xxx\",\"reason\":\"…\"} 修改已注入的记忆；不确定 id 就不要写。\n\
-3. session 与 daily 是摘要：只写短句。没有可写的字段就省略或留空数组。";
+1. 结构化事实（已确认/已否定/发现、资产、端口、端点、CVE、证据原文、具体漏洞结论）已由探索图保存，禁止在 long_term 中重复书写，也不要写 fact/entity/relation 类型；资产与证据只能作为锚点 id 填在 asset_ids/evidence_ids。\n\
+2. long_term 只写以后还能复用的经验层内容：工具用法、绕坑策略、误报特征、已否定方向、用户约定与操作偏好，最多 3 条；不要写猜测或一次性执行细节。\n\
+3. 不要直接修改或删除已有记忆（不要输出 update/delete 操作）；需要修正旧记忆时，用 add 写一条新的候选经验，由用户在记忆面板审核采纳。\n\
+4. session 与 daily 是摘要：只写短句。没有可写的字段就省略或留空数组。";
 
 /// 从运行记录里抽取记忆并写入存储（同时返回本次 memory 调用的用量统计）。
 ///
@@ -769,13 +942,14 @@ pub async fn extract_and_store_with_stats(
     day: &str,
     transcript: &str,
     turn: usize,
+    scope_key: &str,
 ) -> Result<(MemoryExtraction, CallStats), String> {
     let (evaluation, meta) = roles
         .complete_json_validated::<MemoryEvaluation>(
             Role::Memory,
             MEMORY_SYSTEM_PROMPT,
             transcript,
-            Some(1024),
+            Some(4096),
             |evaluation| {
                 if evaluation.long_term.len() > 8 {
                     return Err("long_term 最多 8 条".to_string());
@@ -786,11 +960,12 @@ pub async fn extract_and_store_with_stats(
         .await
         .map_err(|error| error.to_string())?;
     let stats = CallStats::from_meta(&meta);
-    let extraction = apply_evaluation(store, session_id, day, turn, evaluation).await?;
+    let extraction = apply_evaluation(store, session_id, day, turn, evaluation, scope_key).await?;
     Ok((extraction, stats))
 }
 
 /// 从运行记录里抽取记忆并写入存储。
+#[allow(clippy::too_many_arguments)]
 pub async fn extract_and_store(
     roles: &Arc<wc_llm::ModelRuntime>,
     store: &dyn MemoryStore,
@@ -798,19 +973,22 @@ pub async fn extract_and_store(
     day: &str,
     transcript: &str,
     turn: usize,
+    scope_key: &str,
 ) -> Result<MemoryExtraction, String> {
-    extract_and_store_with_stats(roles, store, session_id, day, transcript, turn)
+    extract_and_store_with_stats(roles, store, session_id, day, transcript, turn, scope_key)
         .await
         .map(|(extraction, _)| extraction)
 }
 
 /// 把一次 `MemoryEvaluation` 落库（拆出来便于单测，不经过模型）。
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_evaluation(
     store: &dyn MemoryStore,
     session_id: &str,
     day: &str,
     turn: usize,
     evaluation: MemoryEvaluation,
+    scope_key: &str,
 ) -> Result<MemoryExtraction, String> {
     let mut summary = MemoryExtraction::default();
     let source = SourceRef::extract(session_id, day, turn);
@@ -839,9 +1017,27 @@ pub async fn apply_evaluation(
                 entity,
                 aliases,
                 relation,
+                asset_ids,
+                evidence_ids,
+                scope_key: op_scope,
+                valid_until,
             } => {
                 let text = text.trim();
                 if text.is_empty() {
+                    summary.skipped += 1;
+                    continue;
+                }
+                // 经验层定位：L3 只保留可复用经验/约定/习惯，结构化事实归探索图。
+                // 不静默丢弃：写进 skip 审计表，用户在记忆工作台能看到「为什么这条没进长期记忆」。
+                if !matches!(
+                    kind,
+                    MemoryKind::Experience | MemoryKind::Convention | MemoryKind::Habit
+                ) {
+                    let reason = "结构化事实归「探索图」，不进长期记忆经验层";
+                    tracing::info!(kind = %kind.as_str(), "跳过非经验类长期记忆候选（事实归探索图）");
+                    if let Err(error) = store.record_skip(session_id, None, text, reason).await {
+                        tracing::warn!(%error, "非经验类候选写入 skip 审计失败");
+                    }
                     summary.skipped += 1;
                     continue;
                 }
@@ -851,6 +1047,13 @@ pub async fn apply_evaluation(
                 entry.entity = entity.clone();
                 entry.aliases = aliases.clone();
                 entry.relation = relation.clone();
+                entry.asset_ids = asset_ids.clone();
+                entry.evidence_ids = evidence_ids.clone();
+                entry.scope_key = op_scope
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| scope_key.to_string());
+                entry.valid_until = valid_until.clone();
                 match store.add_candidate(entry).await {
                     Ok(MemoryWrite::Created { .. }) => summary.candidates += 1,
                     Ok(MemoryWrite::Duplicate { .. }) => summary.duplicates += 1,
@@ -860,22 +1063,30 @@ pub async fn apply_evaluation(
                     Err(error) => return Err(error),
                 }
             }
-            LongTermOp::Update { id, text, kind } => {
-                if store.update_entry(id, text, *kind).await? {
-                    summary.updated += 1;
-                }
-            }
-            LongTermOp::Delete { id, .. } => {
-                if store.delete_entry(id).await? {
-                    summary.deleted += 1;
-                }
+            // 模型不能直接改删已有长期记忆：只记跳过计数，由用户在工作台审核处理。
+            LongTermOp::Update { id, .. } | LongTermOp::Delete { id, .. } => {
+                tracing::info!(id = %id, "忽略模型对已有长期记忆的直接修改/删除请求（只允许提候选）");
+                summary.skipped += 1;
             }
         }
     }
 
     if let Some(patch) = &evaluation.session {
-        let text = render_session_patch(patch);
-        if !text.is_empty() {
+        let rendered = render_session_patch(patch);
+        if !rendered.is_empty() {
+            // 字段级合并：只给部分字段时保留旧摘要里的目标/决策等，不整段覆盖丢失。
+            let existing = store
+                .recall(session_id, day)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .find(|entry| {
+                    entry.scope == MemoryScope::Session
+                        && entry.kind == MemoryKind::SessionSummary
+                })
+                .map(|entry| entry.text)
+                .unwrap_or_default();
+            let text = merge_summary_parts(&existing, &rendered);
             let mut entry = MemoryEntry::draft(
                 MemoryScope::Session,
                 MemoryKind::SessionSummary,
@@ -903,20 +1114,37 @@ pub async fn apply_evaluation(
     Ok(summary)
 }
 
+/// 记忆抽取时单条消息正文上限（字符）。
+pub const EXTRACTION_MESSAGE_MAX_CHARS: usize = 300;
+/// 记忆抽取提交给 memory 角色的总字符上限。
+pub const EXTRACTION_TRANSCRIPT_MAX_CHARS: usize = 4_000;
+
 /// 从会话历史拼出抽取用的记录文本（截断到 `max_chars`）。
 pub fn transcript_for_extraction(records: &[(String, String)], max_chars: usize) -> String {
     let mut out = String::new();
     for (role, text) in records {
-        let text: String = text.chars().take(600).collect();
+        let text: String = text.chars().take(EXTRACTION_MESSAGE_MAX_CHARS).collect();
         let text = text.trim();
         if text.is_empty() {
             continue;
         }
         out.push_str(&format!("[{role}] {text}\n"));
     }
-    if out.chars().count() > max_chars {
-        let cut: String = out.chars().take(max_chars).collect();
-        return cut;
+    let total = out.chars().count();
+    if total > max_chars {
+        // 保留头 25%（目标/背景）+ 尾 75%（最新执行结局与结论），不再从头部一刀切丢掉最新结果。
+        // 省略标记也计入 max_chars 预算，保证返回总长不超限。
+        let marker = "\n…（中间内容已省略）…\n";
+        let marker_len = marker.chars().count();
+        if max_chars <= marker_len + 8 {
+            return out.chars().take(max_chars).collect();
+        }
+        let budget = max_chars - marker_len;
+        let head = budget / 4;
+        let tail = budget - head;
+        let head_text: String = out.chars().take(head).collect();
+        let tail_text: String = out.chars().skip(total - tail).collect();
+        return format!("{head_text}{marker}{tail_text}");
     }
     out
 }
@@ -960,6 +1188,22 @@ mod tests {
         let mut entry = MemoryEntry::draft(scope, kind, text, &SourceRef::user());
         entry.status = "accepted".to_string();
         entry
+    }
+
+    #[test]
+    fn expired_experience_is_filtered_out_of_recall() {
+        let today = "2026-01-10";
+        let mut expired = entry(MemoryScope::LongTerm, MemoryKind::Convention, "已过期的约定");
+        expired.valid_until = Some("2026-01-01".into());
+        let mut today_entry = entry(MemoryScope::LongTerm, MemoryKind::Convention, "今天到期");
+        today_entry.valid_until = Some("2026-01-10".into());
+        let forever = entry(MemoryScope::LongTerm, MemoryKind::Experience, "长期经验");
+        assert!(is_expired(&expired, today));
+        assert!(!is_expired(&today_entry, today), "当天到期当天仍有效");
+        assert!(!is_expired(&forever, today));
+        let kept = filter_experience_at(vec![expired.clone(), today_entry, forever], "", false, today);
+        assert_eq!(kept.len(), 2, "过期经验不应被注入: {kept:?}");
+        assert!(kept.iter().all(|item| item.text != "已过期的约定"));
     }
 
     #[test]

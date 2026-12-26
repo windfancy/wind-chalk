@@ -144,9 +144,25 @@ impl Tool for WriteTool {
         else {
             return bad_args("缺少参数 path 或 content");
         };
-        let resolved = match resolve_in_scope(ctx, path) {
-            Ok(resolved) => resolved,
-            Err(error) => return scope_error(error),
+        // 服务层注入会话输出目录时，相对路径默认落到 `output_dir`（产物按会话隔离）。
+        let output_base = ctx.output_dir.clone().filter(|_dir| {
+            let raw = std::path::Path::new(path);
+            !raw.is_absolute()
+        });
+        let resolved = match output_base {
+            Some(dir) => {
+                let scoped = ToolContext::new(&dir)
+                    .with_allow_dirs(vec![ctx.workdir.clone()])
+                    .with_output_dir(None);
+                match resolve_in_scope(&scoped, path) {
+                    Ok(resolved) => resolved,
+                    Err(error) => return scope_error(error),
+                }
+            }
+            None => match resolve_in_scope(ctx, path) {
+                Ok(resolved) => resolved,
+                Err(error) => return scope_error(error),
+            },
         };
         if let Some(parent) = resolved.parent()
             && let Err(error) = tokio::fs::create_dir_all(parent).await
@@ -156,7 +172,11 @@ impl Tool for WriteTool {
         if let Err(error) = tokio::fs::write(&resolved, content.as_bytes()).await {
             return io_error(&format!("写入 {path} 失败"), error);
         }
-        ToolOutcome::ok(format!("已写入 {path}（{} 字节）", content.len()))
+        let shown = resolved
+            .strip_prefix(&ctx.workdir)
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| resolved.to_string_lossy().to_string());
+        ToolOutcome::ok(format!("已写入 {shown}（{} 字节）", content.len()))
     }
 }
 
@@ -202,9 +222,25 @@ impl Tool for EditTool {
         if old.is_empty() {
             return bad_args("old_string 不能为空");
         }
-        let resolved = match resolve_in_scope(ctx, path) {
-            Ok(resolved) => resolved,
-            Err(error) => return scope_error(error),
+        // 若相对路径在会话输出目录里存在，优先改输出目录里的产物文件。
+        let output_hit = ctx.output_dir.as_ref().filter(|dir| {
+            let raw = std::path::Path::new(path);
+            !raw.is_absolute() && dir.join(raw).is_file()
+        });
+        let resolved = match output_hit {
+            Some(dir) => {
+                let scoped = ToolContext::new(dir)
+                    .with_allow_dirs(vec![ctx.workdir.clone()])
+                    .with_output_dir(None);
+                match resolve_in_scope(&scoped, path) {
+                    Ok(resolved) => resolved,
+                    Err(error) => return scope_error(error),
+                }
+            }
+            None => match resolve_in_scope(ctx, path) {
+                Ok(resolved) => resolved,
+                Err(error) => return scope_error(error),
+            },
         };
         let original = match tokio::fs::read_to_string(&resolved).await {
             Ok(text) => text,
@@ -609,6 +645,9 @@ pub async fn run_external_shell(
         }
     };
 
+    // Windows：把子进程放进 Job Object（KILL_ON_JOB_CLOSE），超时/取消/结束时杀整棵进程树，
+    // 不依赖外部 taskkill.exe。
+    let job = attach_job(&child);
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out_task = tokio::spawn(read_capped(stdout, CHILD_OUTPUT_CAP));
@@ -619,6 +658,7 @@ pub async fn run_external_shell(
 
     let status = tokio::select! {
         _ = &mut cancelled => {
+            terminate_job(job.as_ref());
             kill_tree(&mut child).await;
             let _ = child.wait().await;
             out_task.abort();
@@ -629,11 +669,13 @@ pub async fn run_external_shell(
             match result {
                 Ok(Ok(status)) => status,
                 Ok(Err(error)) => {
+                    terminate_job(job.as_ref());
                     out_task.abort();
                     err_task.abort();
                     return ToolOutcome::failed(ErrorCode::Internal, format!("等待子进程失败: {error}"));
                 }
                 Err(_) => {
+                    terminate_job(job.as_ref());
                     kill_tree(&mut child).await;
                     let _ = child.wait().await;
                     out_task.abort();
@@ -647,8 +689,11 @@ pub async fn run_external_shell(
         }
     };
 
-    let stdout_bytes = out_task.await.unwrap_or_default();
-    let stderr_bytes = err_task.await.unwrap_or_default();
+    // 正常退出后仍可能有孙进程继承管道句柄：限时收集输出，避免无限等 EOF 挂死。
+    let stdout_bytes = collect_output(out_task).await;
+    let stderr_bytes = collect_output(err_task).await;
+    // 结束：job 离开作用域时关闭句柄（KILL_ON_JOB_CLOSE 会清掉残留孙进程）。
+    drop(job);
     let exit_code = status.code().unwrap_or(-1);
     let stdout_text = String::from_utf8_lossy(&stdout_bytes).to_string();
     let stderr_text = String::from_utf8_lossy(&stderr_bytes).to_string();
@@ -690,6 +735,111 @@ pub async fn run_external_shell(
     }
 }
 
+/// 限时收集子进程输出任务（2s 内没到 EOF 就取消读取并取回已收到的部分）。
+async fn collect_output(
+    mut task: tokio::task::JoinHandle<Vec<u8>>,
+) -> Vec<u8> {
+    match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => Vec::new(),
+        Err(_) => {
+            task.abort();
+            Vec::new()
+        }
+    }
+}
+
+/// Windows Job Object 句柄包装（非 Windows 无此模块）。
+#[cfg(windows)]
+pub(crate) mod job_object {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+
+    pub struct JobGuard(HANDLE);
+    // HANDLE 可在跨线程的 async 任务中持有。
+    unsafe impl Send for JobGuard {}
+    unsafe impl Sync for JobGuard {}
+
+    impl JobGuard {
+        pub fn attach(child: &tokio::process::Child) -> Option<Self> {
+            let raw = child.raw_handle()?;
+            Self::from_handle(raw as HANDLE)
+        }
+
+        pub fn from_handle(raw: HANDLE) -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let set = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if set == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                if AssignProcessToJobObject(job, raw) == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+
+        pub fn terminate(&self) {
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+type JobHandle = job_object::JobGuard;
+#[cfg(not(windows))]
+struct JobHandle;
+
+fn attach_job(child: &tokio::process::Child) -> Option<JobHandle> {
+    #[cfg(windows)]
+    {
+        job_object::JobGuard::attach(child)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+        None
+    }
+}
+
+fn terminate_job(job: Option<&JobHandle>) {
+    #[cfg(windows)]
+    if let Some(job) = job {
+        job.terminate();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = job;
+    }
+}
+
 async fn read_capped<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>, cap: usize) -> Vec<u8> {
     let Some(mut reader) = reader else {
         return Vec::new();
@@ -711,21 +861,12 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(reader: Option<R>, cap: us
     collected
 }
 
-/// 杀掉子进程树（Windows: `taskkill /T /F`；Unix: 杀掉进程组/子进程）。
+/// 杀掉子进程树（Windows: Job Object 已在调用前 Terminate；Unix: 杀掉进程组/子进程）。
 async fn kill_tree(child: &mut tokio::process::Child) {
     let Some(pid) = child.id() else {
         let _ = child.kill().await;
         return;
     };
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-    }
     #[cfg(unix)]
     {
         // 先杀进程组（子进程可能自己再 fork），再兜底杀直接子进程。
@@ -734,6 +875,7 @@ async fn kill_tree(child: &mut tokio::process::Child) {
             libc::kill(pid as i32, libc::SIGKILL);
         }
     }
+    let _ = pid;
     let _ = child.kill().await;
 }
 

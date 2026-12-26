@@ -35,6 +35,7 @@ pub fn qtype_name(code: u16) -> &'static str {
         15 => "MX",
         16 => "TXT",
         28 => "AAAA",
+        252 => "AXFR",
         _ => "UNKNOWN",
     }
 }
@@ -93,7 +94,9 @@ fn decode_name(packet: &[u8], offset: usize) -> Result<(String, usize), String> 
         if len > 63 || cursor + 1 + len as usize > packet.len() {
             return Err("DNS 标签越界".into());
         }
-        labels.push(String::from_utf8_lossy(&packet[cursor + 1..cursor + 1 + len as usize]).to_string());
+        labels.push(
+            String::from_utf8_lossy(&packet[cursor + 1..cursor + 1 + len as usize]).to_string(),
+        );
         cursor += 1 + len as usize;
     }
     Ok((labels.join("."), next.unwrap_or(cursor)))
@@ -101,7 +104,11 @@ fn decode_name(packet: &[u8], offset: usize) -> Result<(String, usize), String> 
 
 fn decode_rdata(rtype: u16, rdata: &[u8], packet: &[u8], rdata_offset: usize) -> String {
     match rtype {
-        1 if rdata.len() == 4 => rdata.iter().map(|b| b.to_string()).collect::<Vec<_>>().join("."),
+        1 if rdata.len() == 4 => rdata
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join("."),
         28 if rdata.len() == 16 => {
             let groups: Vec<String> = rdata
                 .chunks(2)
@@ -156,6 +163,15 @@ fn build_query(name: &str, qtype: u16, id: u16) -> Result<Vec<u8>, String> {
 }
 
 fn parse_response(packet: &[u8], name: &str, qtype: u16) -> Result<Vec<DnsRecord>, String> {
+    parse_records(packet, name, qtype, false)
+}
+
+fn parse_records(
+    packet: &[u8],
+    name: &str,
+    qtype: u16,
+    all_types: bool,
+) -> Result<Vec<DnsRecord>, String> {
     if packet.len() < 12 {
         return Err("DNS 响应截断".into());
     }
@@ -194,7 +210,9 @@ fn parse_response(packet: &[u8], name: &str, qtype: u16) -> Result<Vec<DnsRecord
         }
         let rdata = &packet[cursor..cursor + rdlen];
         let value = decode_rdata(rtype, rdata, packet, cursor);
-        if !value.is_empty() && (qtype == 255 || rtype == qtype || rtype == 5 || rtype == 2) {
+        if !value.is_empty()
+            && (all_types || qtype == 255 || rtype == qtype || rtype == 5 || rtype == 2)
+        {
             records.push(DnsRecord {
                 name: if rr_name.is_empty() {
                     name.to_string()
@@ -298,6 +316,102 @@ pub async fn resolve(
     parse_response(&data, name, qtype)
 }
 
+/// 尝试对 `nameserver`（`host:port`）发起 AXFR 区域传送，返回收到的全部记录。
+///
+/// 仅发送单条标准 AXFR 查询并读取响应；服务端拒绝（RCODE 非 0）或连接失败时返回错误。
+pub async fn zone_transfer(
+    domain: &str,
+    nameserver: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Vec<DnsRecord>, String> {
+    let id = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u16)
+        .unwrap_or(1))
+    .max(1);
+    let mut query = build_query(domain, 252, id)?;
+    query[2] = 0x00; // AXFR 不使用递归（RFC 5936）
+
+    let mut stream = tokio::select! {
+        _ = cancel.cancelled() => return Err("AXFR 已取消".into()),
+        result = tokio::time::timeout(timeout, TcpStream::connect(nameserver)) =>
+            result.map_err(|_| "AXFR TCP 连接超时".to_string())?
+                .map_err(|error| format!("AXFR TCP 连接失败: {error}"))?,
+    };
+    let len = (query.len() as u16).to_be_bytes();
+    let mut framed = Vec::with_capacity(query.len() + 2);
+    framed.extend_from_slice(&len);
+    framed.extend_from_slice(&query);
+    stream
+        .write_all(&framed)
+        .await
+        .map_err(|error| format!("AXFR TCP 写入失败: {error}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|error| format!("AXFR TCP 刷新失败: {error}"))?;
+
+    let mut records: Vec<DnsRecord> = Vec::new();
+    let mut messages = 0usize;
+    let mut ended = false;
+    // 整体截止时间：避免对端逐字节滴流拖住工具（每条消息单独超时不够）
+    let deadline = tokio::time::Instant::now() + timeout.saturating_mul(4);
+    loop {
+        if messages >= 512 || records.len() >= 5000 || ended {
+            break;
+        }
+        if cancel.is_cancelled() {
+            return Err("AXFR 已取消".into());
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let mut header = [0u8; 2];
+        let read = tokio::select! {
+            _ = cancel.cancelled() => return Err("AXFR 已取消".into()),
+            result = tokio::time::timeout(remaining, stream.read_exact(&mut header)) => result,
+        };
+        match read {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break, // 对端关闭或读超时：结束读取
+        }
+        let size = u16::from_be_bytes(header) as usize;
+        if size < 12 {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let mut body = vec![0u8; size];
+        let ok = tokio::select! {
+            _ = cancel.cancelled() => return Err("AXFR 已取消".into()),
+            result = tokio::time::timeout(remaining, stream.read_exact(&mut body)) => result,
+        };
+        match ok {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break,
+        }
+        messages += 1;
+        let rcode = body[3] & 0x0f;
+        if rcode != 0 {
+            return Err(format!("AXFR 被拒绝 (RCODE={rcode})"));
+        }
+        let batch = parse_records(&body, domain, 252, true)?;
+        for record in batch {
+            if record.rtype == "SOA" && !records.is_empty() {
+                // 结尾 SOA：区域传送完成
+                ended = true;
+                break;
+            }
+            records.push(record);
+        }
+    }
+    Ok(records)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +463,38 @@ mod tests {
         assert_eq!(qtype_code("AAAA"), Some(28));
         assert_eq!(qtype_code("BOGUS"), None);
         assert_eq!(qtype_name(15), "MX");
+    }
+
+    #[tokio::test]
+    async fn zone_transfer_stops_at_overall_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf).await; // 读走查询后挂住不响应
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+        let cancel = CancellationToken::new();
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            zone_transfer(
+                "example.com",
+                &addr.to_string(),
+                Duration::from_millis(50),
+                &cancel,
+            ),
+        )
+        .await
+        .expect("zone_transfer 应在整体截止时间内返回");
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "实际耗时 {:?}",
+            started.elapsed()
+        );
     }
 }

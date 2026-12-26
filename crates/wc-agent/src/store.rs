@@ -39,17 +39,16 @@ pub struct MessageRecord {
     pub agent_role: Option<String>,
 }
 
-/// 一次工具调用的记录（写入 `tool_calls`）。
+/// 工具调用开始：落 `running` 行并返回内部审计记录 id。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolCallRecord {
-    pub id: String,
+pub struct ToolCallStart {
+    /// 模型给出的 tool_call id（普通列，可重复）。
+    pub call_id: String,
     pub session_id: String,
     pub run_id: Option<String>,
     pub tool_name: String,
     pub args_json: String,
     pub risk: String,
-    pub status: String,
-    pub duration_ms: Option<i64>,
 }
 
 /// 排队中的用户输入（steer / followup）。
@@ -70,6 +69,7 @@ pub struct UsageEntry {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
     pub cost_usd: Option<f64>,
     pub price_version: Option<String>,
     /// `ok` / `fallback` / `error`。
@@ -87,14 +87,6 @@ pub struct SavePlan {
     pub revision: i64,
     pub status: String,
     pub analysis: Option<String>,
-    /// 规划时冻结的授权范围快照（JSON：`{entries, mode}`）。
-    pub scope_snapshot_json: Option<String>,
-    /// goal 级状态：`pending` / `met` / `unmet`。
-    pub goal_status: Option<String>,
-    /// 已执行的增量重规划轮数。
-    pub loop_count: i64,
-    /// goal 级验收判据快照（JSON 字符串数组）。
-    pub goal_criteria_json: Option<String>,
     pub nodes: Vec<SavePlanNode>,
 }
 
@@ -103,17 +95,13 @@ pub struct SavePlan {
 pub struct SavePlanNode {
     pub node_key: String,
     pub title: String,
-    pub kind: String,
     pub status: String,
     pub depends_on: Vec<String>,
     pub tool_hint: Option<String>,
-    pub acceptance_json: Option<String>,
     /// 攻击意图（JSON：`AttackIntent`）；通用工程节点为 `None`。
     pub intent_json: Option<String>,
     /// 锚定资产 id 列表。
     pub asset_ids: Vec<String>,
-    /// 节点验收判定（JSON：`Verdict`）。
-    pub verdict_json: Option<String>,
     pub attempts: i64,
     pub position: i64,
 }
@@ -122,14 +110,11 @@ pub struct SavePlanNode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedPlan {
     pub id: String,
+    pub session_id: String,
     pub objective: String,
     pub revision: i64,
     pub status: String,
     pub analysis: Option<String>,
-    pub scope_snapshot_json: Option<String>,
-    pub goal_status: Option<String>,
-    pub loop_count: i64,
-    pub goal_criteria_json: Option<String>,
     pub nodes: Vec<SavedPlanNode>,
 }
 
@@ -138,27 +123,13 @@ pub struct SavedPlan {
 pub struct SavedPlanNode {
     pub node_key: String,
     pub title: String,
-    pub kind: String,
     pub status: String,
     pub depends_on: Vec<String>,
     pub tool_hint: Option<String>,
-    pub acceptance_json: Option<String>,
     pub intent_json: Option<String>,
     pub asset_ids: Vec<String>,
-    pub verdict_json: Option<String>,
     pub attempts: i64,
     pub position: i64,
-}
-
-/// 待落库的计划修订记录（`plan_revisions`）。
-#[derive(Debug, Clone, PartialEq)]
-pub struct SavePlanRevision {
-    pub plan_id: String,
-    pub revision: i64,
-    pub loop_count: i64,
-    pub reason: String,
-    pub gaps: Vec<String>,
-    pub changes_json: Option<String>,
 }
 
 /// 待落盘的证据。
@@ -167,7 +138,8 @@ pub struct SaveEvidence {
     pub session_id: String,
     pub run_id: Option<String>,
     pub tool_call_id: Option<String>,
-    /// `tool_output` / `artifact` / `test`。
+    pub node_key: Option<String>,
+    /// `tool_output` / `artifact` / `test` / `file`。
     pub kind: String,
     pub bytes: Vec<u8>,
     pub mime: Option<String>,
@@ -180,20 +152,6 @@ pub struct EvidenceRef {
     pub id: String,
     pub sha256: String,
     pub bytes: i64,
-}
-
-/// 待落库的评估记录。
-#[derive(Debug, Clone, PartialEq)]
-pub struct SaveEvaluation {
-    pub session_id: String,
-    pub run_id: Option<String>,
-    pub task_id: Option<String>,
-    pub criterion_id: Option<String>,
-    pub passed: bool,
-    pub evidence_refs: Vec<String>,
-    pub reason: String,
-    /// `deterministic` / `judge`。
-    pub source: String,
 }
 
 /// 待落库的压缩记录。
@@ -225,18 +183,18 @@ pub struct ApprovalDecisionRecord {
     pub decision: String,
     pub decided_by: String,
     pub reason: Option<String>,
+    /// 模型审批/核验的结构化输出（JSON 字符串）。
+    pub details: Option<String>,
 }
 
-/// Agent 需要的持久化能力。
+/// Agent 需要的持久化能力（全部方法必须显式实现，不提供静默默认空实现）。
 #[async_trait]
 pub trait AgentStore: Send + Sync + 'static {
-    /// 记录一条审批决定（默认 no-op；SQLite 实现落 `approval_decisions` 审计表）。
+    /// 记录一条审批决定（落 `approval_decisions` 审计表）。
     async fn record_approval_decision(
         &self,
-        _record: ApprovalDecisionRecord,
-    ) -> Result<(), AgentError> {
-        Ok(())
-    }
+        record: ApprovalDecisionRecord,
+    ) -> Result<(), AgentError>;
 
     /// 会话历史（按 `channel_seq` 升序，最近 `limit` 条）。
     async fn history(
@@ -258,6 +216,16 @@ pub trait AgentStore: Send + Sync + 'static {
         agent_role: Option<&str>,
     ) -> Result<MessageRecord, AgentError>;
 
+    /// 单事务追加一条排队补充消息并标记队列已消费（失败整体回滚，消息不丢）。
+    async fn append_queued_message(
+        &self,
+        session_id: &str,
+        run_id: Option<&str>,
+        role: &str,
+        content_json: &str,
+        queued_ids: &[i64],
+    ) -> Result<MessageRecord, AgentError>;
+
     /// 更新运行状态（终态会释放会话的 `active_run_id`）。
     async fn set_run_status(
         &self,
@@ -269,8 +237,18 @@ pub trait AgentStore: Send + Sync + 'static {
     /// 累加运行用量。
     async fn add_run_usage(&self, run_id: &str, tokens: i64, turns: i64) -> Result<(), AgentError>;
 
-    /// 记录（或更新）一次工具调用。
-    async fn record_tool_call(&self, record: ToolCallRecord) -> Result<(), AgentError>;
+    /// 工具调用开始：插入 `running` 审计行并返回内部记录 id。
+    async fn begin_tool_call(&self, start: ToolCallStart) -> Result<String, AgentError>;
+
+    /// 工具调用结束：按内部记录 id 更新终态、耗时与可选回填字段。
+    async fn finish_tool_call(
+        &self,
+        record_id: &str,
+        status: &str,
+        duration_ms: Option<i64>,
+        approval_id: Option<&str>,
+        evidence_id: Option<&str>,
+    ) -> Result<(), AgentError>;
 
     /// 取出并消费排队输入。
     async fn take_queued_inputs(
@@ -282,9 +260,9 @@ pub trait AgentStore: Send + Sync + 'static {
     /// 用量入账（`usage_ledger`）。
     async fn record_usage(&self, entry: UsageEntry) -> Result<(), AgentError>;
 
-    // ---------- M3：计划 / 证据 / 评估 / 压缩 / 检查点 ----------
+    // ---------- 计划 / 证据 / 压缩 / 检查点 ----------
 
-    /// 保存一份计划及其节点（覆盖同 id）。
+    /// 保存一份计划及其节点（同 id 增量 upsert，保留未变节点时间戳）。
     async fn save_plan(&self, plan: SavePlan) -> Result<(), AgentError>;
 
     /// 更新计划状态/修订号。
@@ -295,46 +273,34 @@ pub trait AgentStore: Send + Sync + 'static {
         revision: i64,
     ) -> Result<(), AgentError>;
 
-    /// 更新 goal 级状态与重规划轮数（默认 no-op；SQLite 实现落 `plans.goal_status/loop_count`）。
-    async fn set_plan_goal(
-        &self,
-        _plan_id: &str,
-        _goal_status: &str,
-        _loop_count: i64,
-    ) -> Result<(), AgentError> {
-        Ok(())
-    }
-
-    /// 追加一条计划修订记录（默认 no-op；SQLite 实现落 `plan_revisions`）。
-    async fn add_plan_revision(&self, _revision: SavePlanRevision) -> Result<(), AgentError> {
-        Ok(())
-    }
-
-    /// 更新节点状态（可选写 verdict 与 attempts）。
+    /// 更新节点状态（可选写 attempts）。
     async fn set_node_status(
         &self,
         plan_id: &str,
         node_key: &str,
         status: &str,
-        verdict_json: Option<&str>,
         attempts: Option<i64>,
     ) -> Result<(), AgentError>;
 
     /// 读回计划与节点当前状态（恢复用）。
     async fn load_plan(&self, plan_id: &str) -> Result<Option<SavedPlan>, AgentError>;
 
-    /// 写入证据（内容寻址 + 去重）。
+    /// 判断会话是否属于给定根会话树（恢复计划归属校验）。
+    async fn session_in_tree(
+        &self,
+        root_session_id: &str,
+        candidate_session_id: &str,
+    ) -> Result<bool, AgentError>;
+
+    /// 写入证据（内容寻址去重主表 + 每次产出追加关联行）。
     async fn save_evidence(&self, input: SaveEvidence) -> Result<EvidenceRef, AgentError>;
 
-    /// 把证据 id 回填到工具调用记录。
+    /// 把证据 id 回填到工具调用审计记录（按内部记录 id）。
     async fn attach_tool_evidence(
         &self,
-        tool_call_id: &str,
+        record_id: &str,
         evidence_id: &str,
     ) -> Result<(), AgentError>;
-
-    /// 记一条评估结果。
-    async fn record_evaluation(&self, input: SaveEvaluation) -> Result<(), AgentError>;
 
     /// 记一条上下文压缩记录。
     async fn record_compaction(&self, input: SaveCompaction) -> Result<(), AgentError>;
@@ -345,85 +311,72 @@ pub trait AgentStore: Send + Sync + 'static {
     /// 读最近一次检查点（会话级，恢复用）。
     async fn latest_checkpoint(&self, session_id: &str) -> Result<Option<String>, AgentError>;
 
-    /// 读本运行已有的证据 id（judge 只能引用这些）。
+    /// 读本运行关联的证据 id（经 `evidence_links` 精确关联）。
     async fn evidence_for_run(&self, run_id: &str) -> Result<Vec<String>, AgentError>;
 
     /// 本会话已消耗的 token 总量（重启/恢复后算剩余预算用）。
-    async fn session_spent_tokens(&self, _session_id: &str) -> Result<i64, AgentError> {
-        Ok(0)
-    }
+    async fn session_spent_tokens(&self, session_id: &str) -> Result<i64, AgentError>;
 
-    /// 读一条证据的正文（judge 附带证据正文用；默认不支持 → `None`）。
-    async fn evidence_content(&self, _evidence_id: &str) -> Result<Option<String>, AgentError> {
-        Ok(None)
-    }
+    /// 读一条证据的正文。
+    async fn evidence_content(&self, evidence_id: &str) -> Result<Option<String>, AgentError>;
 
-    // ---------------- 任务白板（默认空实现；SqliteAgentStore 覆盖） ----------------
+    // ---------------- 任务白板 ----------------
 
     async fn board_list_tasks(
         &self,
-        _session_id: &str,
-    ) -> Result<Vec<crate::board::BoardTask>, AgentError> {
-        Ok(Vec::new())
-    }
+        session_id: &str,
+    ) -> Result<Vec<crate::board::BoardTask>, AgentError>;
 
     async fn board_create_task(
         &self,
-        _task: crate::board::NewBoardTask,
-    ) -> Result<Option<crate::board::BoardTask>, AgentError> {
-        Ok(None)
-    }
+        task: crate::board::NewBoardTask,
+    ) -> Result<Option<crate::board::BoardTask>, AgentError>;
 
     async fn board_update_task(
         &self,
-        _id: &str,
-        _patch: crate::board::BoardTaskPatch,
-    ) -> Result<Option<crate::board::BoardTask>, AgentError> {
-        Ok(None)
-    }
+        id: &str,
+        patch: crate::board::BoardTaskPatch,
+    ) -> Result<Option<crate::board::BoardTask>, AgentError>;
 
     async fn board_list_findings(
         &self,
-        _session_id: &str,
-    ) -> Result<Vec<crate::board::BoardFinding>, AgentError> {
-        Ok(Vec::new())
-    }
+        session_id: &str,
+    ) -> Result<Vec<crate::board::BoardFinding>, AgentError>;
+
+    /// 会话内的探索事实（`exploration_facts`；供 `task_board_list` 共享给执行器）。
+    async fn board_list_facts(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<crate::board::ExplorationFact>, AgentError>;
 
     async fn board_add_finding(
         &self,
-        _finding: crate::board::NewBoardFinding,
-    ) -> Result<Option<crate::board::BoardFinding>, AgentError> {
-        Ok(None)
-    }
+        finding: crate::board::NewBoardFinding,
+    ) -> Result<Option<crate::board::BoardFinding>, AgentError>;
 
-    /// 按计划节点同步任务（新建或更新；返回同步后的任务）。
+    /// 按计划节点同步任务（新建或更新，含状态）。
     #[allow(clippy::too_many_arguments)]
     async fn board_sync_plan_task(
         &self,
-        _session_id: &str,
-        _run_id: Option<&str>,
-        _node_key: &str,
-        _title: &str,
-        _description: Option<&str>,
-        _acceptance: Option<&str>,
-        _owner: Option<&str>,
-        _position: i64,
-    ) -> Result<Option<crate::board::BoardTask>, AgentError> {
-        Ok(None)
-    }
+        session_id: &str,
+        run_id: Option<&str>,
+        node_key: &str,
+        title: &str,
+        description: Option<&str>,
+        status: &str,
+        owner: Option<&str>,
+        position: i64,
+    ) -> Result<Option<crate::board::BoardTask>, AgentError>;
 
-    /// 按计划节点更新任务状态 / 概要 / 验收说明。
-    #[allow(clippy::too_many_arguments)]
+    /// 按计划节点更新任务状态 / 概要 / 备注。
     async fn board_set_task_status_by_node(
         &self,
-        _session_id: &str,
-        _node_key: &str,
-        _status: &str,
-        _result_summary: Option<&str>,
-        _review_note: Option<&str>,
-    ) -> Result<(), AgentError> {
-        Ok(())
-    }
+        session_id: &str,
+        node_key: &str,
+        status: &str,
+        result_summary: Option<&str>,
+        review_note: Option<&str>,
+    ) -> Result<(), AgentError>;
 }
 
 /// 把工具调用列表转成 JSON（写 `tool_calls` / 消息用）。

@@ -27,30 +27,27 @@ pub async fn session_plan(
         .latest_plan_for_session(&session_id)
         .await
         .map_err(HttpError::from)?;
-    let evaluations = state
-        .store
-        .evaluations_for_session(&session_id)
-        .await
-        .map_err(HttpError::from)?;
     let compactions = state
         .store
         .compactions_for_session(&session_id)
         .await
         .map_err(HttpError::from)?;
-    let revisions = match &plan {
-        Some(row) => state
-            .store
-            .list_plan_revisions(&row.id)
-            .await
-            .map_err(HttpError::from)?,
-        None => Vec::new(),
-    };
     Ok(Json(json!({
         "plan": plan,
-        "evaluations": evaluations,
         "compactions": compactions,
-        "revisions": revisions,
     })))
+}
+
+/// `GET /api/sessions/{id}/exploration`：探索图视图（事实 / 血缘 / 锚点 / 资产覆盖度 / 子代理摘要）。
+pub async fn session_exploration(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    resolve_session(&state, &session_id).await?;
+    let view = crate::exploration::build_exploration(&state.store, &session_id)
+        .await
+        .map_err(|error| HttpError::from(wc_core::ApiError::new(ErrorCode::Internal, error)))?;
+    Ok(Json(view))
 }
 
 /// `GET /api/sessions/{id}/evidence`：证据列表（不含正文）。
@@ -84,15 +81,14 @@ pub async fn evidence_raw(
             ))
         })?;
 
-    // 只允许读 `evidence/` 下的内容寻址文件（路径来自 DB，但再校验一次）。
-    let relative = row.path.trim_start_matches('/');
-    if !relative.starts_with("evidence/") || relative.contains("..") {
+    // 路径来自 DB（新行是工作空间内的绝对路径，旧行是 `evidence/<sha>` 相对路径）；拒绝 `..`。
+    if row.path.contains("..") {
         return Err(HttpError(ApiError::new(
             ErrorCode::ScopeViolation,
             format!("证据路径不合法: {}", row.path),
         )));
     }
-    let path = state.paths.data_dir.join(relative);
+    let path = crate::workspaces::evidence_physical_path(&row, &state.paths.data_dir);
     let bytes = tokio::fs::read(&path).await.map_err(|error| {
         HttpError(ApiError::new(
             ErrorCode::Internal,
@@ -150,17 +146,11 @@ pub async fn run_replay(
         .evidence_ids_for_run(&run_id)
         .await
         .map_err(HttpError::from)?;
-    let evaluations = state
-        .store
-        .evaluations_for_session(&run.session_id)
-        .await
-        .map_err(HttpError::from)?;
     Ok(Json(json!({
         "run": run,
         "channel": channel,
         "tool_calls": tool_calls,
         "evidence_ids": evidence,
-        "evaluations": evaluations,
     })))
 }
 
@@ -195,25 +185,18 @@ pub async fn build_export(
         .latest_plan_for_session(session_id)
         .await
         .map_err(|error| error.to_api())?;
-    let revisions = match &plan {
-        Some(row) => store
-            .list_plan_revisions(&row.id)
-            .await
-            .map_err(|error| error.to_api())?,
-        None => Vec::new(),
-    };
     let evidence = store
         .evidence_for_session(session_id)
-        .await
-        .map_err(|error| error.to_api())?;
-    let evaluations = store
-        .evaluations_for_session(session_id)
         .await
         .map_err(|error| error.to_api())?;
     let compactions = store
         .compactions_for_session(session_id)
         .await
         .map_err(|error| error.to_api())?;
+    // 0.3.3：探索图（事实/血缘/锚点/覆盖）随归档导出。
+    let exploration = crate::exploration::build_exploration(store, session_id)
+        .await
+        .map_err(|error| ApiError::new(ErrorCode::Internal, error))?;
     // 0.1.1：审核状态与验证历史随会话一起归档（reviews.json）。
     let findings = store
         .list_board_findings(session_id)
@@ -311,21 +294,22 @@ pub async fn build_export(
             "messages": messages.len(),
             "channel_messages": channel.len(),
             "evidence": evidence.len(),
-            "evaluations": evaluations.len(),
             "compactions": compactions.len(),
             "plan_nodes": plan.as_ref().map(|plan| plan.nodes.len()).unwrap_or(0),
             "attachments": attachments.len(),
             "attachment_files": attachment_files.len(),
             "findings": findings.len(),
             "finding_reviews": reviews.len(),
+            "exploration_facts": exploration["facts"].as_array().map(Vec::len).unwrap_or(0),
+            "assets": exploration["coverage"]["assets_total"],
         },
         "files": [
             "manifest.json",
             "transcript.md",
             "messages.json",
             "plan.json",
+            "exploration.json",
             "channel.jsonl",
-            "evaluations.json",
             "attachments.json",
             "reviews.json"
         ],
@@ -339,14 +323,12 @@ pub async fn build_export(
             "plan.json",
             pretty(&json!({
                 "plan": plan,
-                "evaluations": evaluations,
                 "compactions": compactions,
                 "evidence": evidence,
-                "revisions": revisions,
             })),
         ),
         ("channel.jsonl", channel_jsonl.into_bytes()),
-        ("evaluations.json", pretty(&json!(evaluations))),
+        ("exploration.json", pretty(&exploration)),
         ("attachments.json", pretty(&json!(attachments))),
         ("reviews.json", pretty(&json!(review_records))),
     ];
@@ -511,7 +493,7 @@ pub async fn import_export(
         channel_messages,
         skipped_files: vec![
             "plan.json".to_string(),
-            "evaluations.json".to_string(),
+            "exploration.json".to_string(),
             "attachments.json".to_string(),
             "reviews.json".to_string(),
             "runs".to_string(),

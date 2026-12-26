@@ -8,13 +8,12 @@ use serde::{Deserialize, Serialize};
 /// 单条 `payload` 序列化后的上限（字节）。超限由发布方截断并打标记。
 pub const MAX_PAYLOAD_BYTES: usize = 8 * 1024;
 
-/// 通道名：计划 / 执行 / 评估 / 压缩 / 系统。
+/// 通道名：计划 / 执行 / 压缩 / 系统。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Channel {
     Plan,
     Execution,
-    Eval,
     Context,
     System,
 }
@@ -25,7 +24,6 @@ impl Channel {
         match self {
             Self::Plan => "plan",
             Self::Execution => "execution",
-            Self::Eval => "eval",
             Self::Context => "context",
             Self::System => "system",
         }
@@ -36,7 +34,6 @@ impl Channel {
         match text.trim().to_ascii_lowercase().as_str() {
             "plan" => Some(Self::Plan),
             "execution" => Some(Self::Execution),
-            "eval" => Some(Self::Eval),
             "context" => Some(Self::Context),
             "system" => Some(Self::System),
             _ => None,
@@ -55,7 +52,7 @@ pub const KNOWN_KINDS: &[(&str, &str)] = &[
     ("plan", "task.created"),
     ("plan", "task.status"),
     ("plan", "instruction.issued"),
-    ("plan", "revised"),
+    ("plan", "created"),
     ("execution", "tool.call"),
     ("execution", "tool.result"),
     ("execution", "subagent.spawned"),
@@ -70,9 +67,6 @@ pub const KNOWN_KINDS: &[(&str, &str)] = &[
     ("execution", "question.answered"),
     ("execution", "delegate.started"),
     ("execution", "delegate.done"),
-    ("eval", "evaluation.result"),
-    ("eval", "feedback"),
-    ("eval", "goal.outcome"),
     ("context", "compaction.started"),
     ("context", "compaction.done"),
     ("context", "compaction.skipped"),
@@ -81,6 +75,7 @@ pub const KNOWN_KINDS: &[(&str, &str)] = &[
     ("system", "role.fallback"),
     ("system", "notice"),
     ("system", "error"),
+    ("system", "report"),
     ("system", "done"),
 ];
 
@@ -269,7 +264,6 @@ mod tests {
         for channel in [
             Channel::Plan,
             Channel::Execution,
-            Channel::Eval,
             Channel::Context,
             Channel::System,
         ] {
@@ -341,7 +335,6 @@ mod tests {
         for channel in [
             Channel::Plan,
             Channel::Execution,
-            Channel::Eval,
             Channel::Context,
             Channel::System,
         ] {

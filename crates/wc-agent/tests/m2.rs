@@ -12,8 +12,8 @@ use wc_agent::context::{
 };
 use wc_agent::{
     AgentError, AgentStore, DeltaBus, DigestConfig, EvidenceRef, MessageRecord, QueuedInputRecord,
-    RunSpec, SaveCompaction, SaveEvaluation, SaveEvidence, SavePlan, SavedPlan, SavedPlanNode,
-    ToolCallRecord, UsageEntry, execute,
+    RunSpec, SaveCompaction, SaveEvidence, SavePlan, SavedPlan, SavedPlanNode, ToolCallStart,
+    UsageEntry, execute,
 };
 use wc_channel::{ChannelBus, ChannelError, ChannelStore, ChannelWriter};
 use wc_core::profile::{CacheMode, Caps, ModelProfile, Protocol};
@@ -114,7 +114,7 @@ impl ChannelStore for ChannelMemory {
 #[derive(Default)]
 struct AgentMemory {
     messages: Mutex<Vec<MessageRecord>>,
-    tool_calls: Mutex<Vec<ToolCallRecord>>,
+    tool_calls: Mutex<Vec<(String, ToolCallStart)>>,
     queued: Mutex<VecDeque<QueuedInputRecord>>,
     statuses: Mutex<Vec<String>>,
     usage: Mutex<Vec<UsageEntry>>,
@@ -209,8 +209,128 @@ impl AgentStore for AgentMemory {
         Ok(())
     }
 
-    async fn record_tool_call(&self, record: ToolCallRecord) -> Result<(), AgentError> {
-        self.tool_calls.lock().unwrap().push(record);
+    async fn record_approval_decision(
+        &self,
+        _record: wc_agent::ApprovalDecisionRecord,
+    ) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    async fn append_queued_message(
+        &self,
+        session_id: &str,
+        run_id: Option<&str>,
+        role: &str,
+        content_json: &str,
+        queued_ids: &[i64],
+    ) -> Result<MessageRecord, AgentError> {
+        {
+            let mut queued = self.queued.lock().unwrap();
+            queued.retain(|item| !queued_ids.contains(&item.id));
+        }
+        self.append_message(session_id, run_id, role, content_json, None, None, None)
+            .await
+    }
+
+    async fn begin_tool_call(&self, start: ToolCallStart) -> Result<String, AgentError> {
+        let mut guard = self.tool_calls.lock().unwrap();
+        let id = format!("tc_{}", guard.len() + 1);
+        guard.push((id.clone(), start));
+        Ok(id)
+    }
+
+    async fn finish_tool_call(
+        &self,
+        _record_id: &str,
+        _status: &str,
+        _duration_ms: Option<i64>,
+        _approval_id: Option<&str>,
+        _evidence_id: Option<&str>,
+    ) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    async fn session_in_tree(
+        &self,
+        root_session_id: &str,
+        candidate_session_id: &str,
+    ) -> Result<bool, AgentError> {
+        Ok(root_session_id == candidate_session_id)
+    }
+
+    async fn session_spent_tokens(&self, _session_id: &str) -> Result<i64, AgentError> {
+        Ok(0)
+    }
+
+    async fn evidence_content(&self, _evidence_id: &str) -> Result<Option<String>, AgentError> {
+        Ok(None)
+    }
+
+    async fn board_list_tasks(
+        &self,
+        _session_id: &str,
+    ) -> Result<Vec<wc_agent::board::BoardTask>, AgentError> {
+        Ok(Vec::new())
+    }
+
+    async fn board_create_task(
+        &self,
+        _task: wc_agent::board::NewBoardTask,
+    ) -> Result<Option<wc_agent::board::BoardTask>, AgentError> {
+        Ok(None)
+    }
+
+    async fn board_update_task(
+        &self,
+        _id: &str,
+        _patch: wc_agent::board::BoardTaskPatch,
+    ) -> Result<Option<wc_agent::board::BoardTask>, AgentError> {
+        Ok(None)
+    }
+
+    async fn board_list_findings(
+        &self,
+        _session_id: &str,
+    ) -> Result<Vec<wc_agent::board::BoardFinding>, AgentError> {
+        Ok(Vec::new())
+    }
+
+    async fn board_list_facts(
+        &self,
+        _session_id: &str,
+    ) -> Result<Vec<wc_agent::board::ExplorationFact>, AgentError> {
+        Ok(Vec::new())
+    }
+
+    async fn board_add_finding(
+        &self,
+        _finding: wc_agent::board::NewBoardFinding,
+    ) -> Result<Option<wc_agent::board::BoardFinding>, AgentError> {
+        Ok(None)
+    }
+
+    async fn board_sync_plan_task(
+        &self,
+        _session_id: &str,
+        _run_id: Option<&str>,
+        _node_key: &str,
+        _title: &str,
+        _description: Option<&str>,
+        _status: &str,
+        _owner: Option<&str>,
+        _position: i64,
+    ) -> Result<Option<wc_agent::board::BoardTask>, AgentError> {
+        Ok(None)
+    }
+
+    async fn board_set_task_status_by_node(
+        &self,
+        _session_id: &str,
+        _node_key: &str,
+        _status: &str,
+        _result_summary: Option<&str>,
+        _review_note: Option<&str>,
+    ) -> Result<(), AgentError> {
         Ok(())
     }
 
@@ -265,7 +385,6 @@ impl AgentStore for AgentMemory {
         plan_id: &str,
         node_key: &str,
         status: &str,
-        verdict_json: Option<&str>,
         attempts: Option<i64>,
     ) -> Result<(), AgentError> {
         let mut guard = self.m3.lock().unwrap();
@@ -274,9 +393,6 @@ impl AgentStore for AgentMemory {
             .entry((plan_id.to_string(), node_key.to_string()))
             .or_insert_with(|| (status.to_string(), None, 0));
         entry.0 = status.to_string();
-        if let Some(verdict) = verdict_json {
-            entry.1 = Some(verdict.to_string());
-        }
         if let Some(attempts) = attempts {
             entry.2 = attempts;
         }
@@ -295,19 +411,16 @@ impl AgentStore for AgentMemory {
         };
         Ok(Some(SavedPlan {
             id: plan.id.clone(),
+            session_id: plan.session_id.clone(),
             objective: plan.objective.clone(),
             revision: plan.revision,
             status: plan.status.clone(),
             analysis: plan.analysis.clone(),
-            scope_snapshot_json: plan.scope_snapshot_json.clone(),
-            goal_status: plan.goal_status.clone(),
-            loop_count: plan.loop_count,
-            goal_criteria_json: plan.goal_criteria_json.clone(),
             nodes: plan
                 .nodes
                 .iter()
                 .map(|node| {
-                    let (status, _verdict, attempts) = guard
+                    let (status, _ignored, attempts) = guard
                         .node_status
                         .get(&(plan.id.clone(), node.node_key.clone()))
                         .cloned()
@@ -315,14 +428,11 @@ impl AgentStore for AgentMemory {
                     SavedPlanNode {
                         node_key: node.node_key.clone(),
                         title: node.title.clone(),
-                        kind: node.kind.clone(),
                         status,
                         depends_on: node.depends_on.clone(),
                         tool_hint: node.tool_hint.clone(),
-                        acceptance_json: node.acceptance_json.clone(),
                         intent_json: node.intent_json.clone(),
                         asset_ids: node.asset_ids.clone(),
-                        verdict_json: node.verdict_json.clone(),
                         attempts,
                         position: node.position,
                     }
@@ -351,11 +461,6 @@ impl AgentStore for AgentMemory {
         _tool_call_id: &str,
         _evidence_id: &str,
     ) -> Result<(), AgentError> {
-        Ok(())
-    }
-
-    async fn record_evaluation(&self, input: SaveEvaluation) -> Result<(), AgentError> {
-        self.m3.lock().unwrap().evaluations.push(input);
         Ok(())
     }
 
@@ -419,6 +524,7 @@ fn profile(name: &str, model: &str, window: u32, local: bool) -> ModelProfile {
             ..Caps::default()
         },
         enabled: true,
+        pricing: None,
     }
 }
 
@@ -510,17 +616,9 @@ fn contract_reply_for(user_request: &str) -> FakeReply {
 #[test]
 fn thresholds_come_from_one_config_for_all_three_managers() {
     let config = CompactionConfig::default();
-    let views = [
-        ContextView::new(ManagerKind::Plan, 32_000),
-        ContextView::new(ManagerKind::Execution, 32_000),
-        ContextView::new(ManagerKind::Evaluation, 32_000),
-    ];
+    let views = [ContextView::new(ManagerKind::Execution, 32_000)];
     let thresholds: Vec<usize> = views.iter().map(|view| view.threshold(&config)).collect();
-    assert_eq!(
-        thresholds,
-        vec![25_600, 25_600, 25_600],
-        "三个管理器阈值必须同源"
-    );
+    assert_eq!(thresholds, vec![25_600], "执行管理器阈值来自统一配置");
     assert_eq!(config.percent, 80);
     assert_eq!(config.threshold(128_000), 102_400);
 
@@ -539,20 +637,20 @@ fn thresholds_come_from_one_config_for_all_three_managers() {
 #[test]
 fn effective_keep_is_clamped_for_small_windows() {
     let config = CompactionConfig::default();
-    // 8k 窗口 → 阈值 6.4k → keep 必须被钳到 3.2k（否则 20k 保留量让压缩永远无效）
+    // 8k 窗口 → 阈值 6.4k → keep 必须被钳到 3.2k（否则保留量过大让压缩永远无效）
     let threshold = config.threshold(8_192);
     assert_eq!(threshold, 6_480, "沿用 wind-pi 的整除口径：8192/100*80");
     assert_eq!(config.effective_keep(threshold), threshold / 2);
     // 大窗口下保留量就是配置值
     let big_threshold = config.threshold(128_000);
-    assert_eq!(config.effective_keep(big_threshold), 20_000);
+    assert_eq!(config.effective_keep(big_threshold), 6_000);
 }
 
 #[test]
 fn config_reads_registry_defaults_and_clamps() {
     let config = CompactionConfig::from_lookup(|_| None);
     assert_eq!(config.percent, 80);
-    assert_eq!(config.keep_recent_tokens, 20_000);
+    assert_eq!(config.keep_recent_tokens, 6_000);
     assert_eq!(config.chunk_tokens, 24_576);
 
     let config = CompactionConfig::from_lookup(|key| match key {
@@ -767,7 +865,7 @@ async fn role_sequence_planner_executor_compactor_digest_are_all_recorded() {
     let planner_provider = Arc::new(FakeProvider::new(
         "planner-model",
         vec![FakeReply::text(
-            r#"{"objective":"读并总结 big.txt","nodes":[{"id":"T1","title":"读文件","kind":"work","depends_on":[],"tool_hint":"read","acceptance":{"kind":"command","command":"echo ok","expect_exit":0}}]}"#,
+            r#"{"objective":"读并总结 big.txt","nodes":[{"id":"T1","title":"读文件","depends_on":[],"tool_hint":"read"}]}"#,
         )],
     ));
     let executor_provider = Arc::new(FakeProvider::new(
@@ -840,8 +938,9 @@ async fn role_sequence_planner_executor_compactor_digest_are_all_recorded() {
         "上下文没超阈值，不该打扰 compactor"
     );
 
-    // 通道里有 plan.revised 与各角色 role.call
-    assert_eq!(rig.channel_store.count("revised"), 1);
+    // 通道里有 task.created 与各角色 role.call（净切后不再有 plan.revised）
+    assert_eq!(rig.channel_store.count("revised"), 0);
+    assert_eq!(rig.channel_store.count("task.created"), 1);
     let roles: Vec<String> = rig
         .channel_store
         .messages()
@@ -916,9 +1015,9 @@ async fn digest_reduces_the_transcript_tokens_sent_to_the_executor() {
         totals[0],
         totals[1]
     );
-    // 差距要显著（大输出从约 20k token 压到几十 token）
+    // 差距要显著（折叠/内联收紧后关闭 digest 的基线也已变小，用相对比例校验）
     assert!(
-        totals[0] - totals[1] > 5_000,
+        totals[1] * 3 < totals[0],
         "digest 应显著降低输入: 关={} 开={}",
         totals[0],
         totals[1]
@@ -1013,7 +1112,6 @@ struct M3State {
     node_status: HashMap<(String, String), (String, Option<String>, i64)>,
     evidence: Vec<(String, String)>,
     evidence_count: u32,
-    evaluations: Vec<SaveEvaluation>,
     compactions: Vec<SaveCompaction>,
     checkpoints: HashMap<String, String>,
     plan_status: HashMap<String, (String, i64)>,

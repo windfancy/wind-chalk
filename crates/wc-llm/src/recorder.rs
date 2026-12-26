@@ -5,7 +5,7 @@ use serde_json::Value;
 /// 一次模型调用的记录（响应与请求都已组装成可落库的形态）。
 #[derive(Debug, Clone)]
 pub struct LlmRecord {
-    /// 角色（`executor` / `planner` / `judge` / `memory` / ...）。
+    /// 角色（`executor` / `planner` / `approver` / `memory` / ...）。
     pub role: String,
     pub profile: String,
     pub model: String,

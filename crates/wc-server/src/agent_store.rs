@@ -9,8 +9,7 @@ use async_trait::async_trait;
 
 use wc_agent::{
     AgentError, AgentStore, ApprovalDecisionRecord, EvidenceRef, MessageRecord, QueuedInputRecord,
-    SaveCompaction, SaveEvaluation, SaveEvidence, SavePlan, SavedPlan, SavedPlanNode,
-    ToolCallRecord, UsageEntry,
+    SaveCompaction, SaveEvidence, SavePlan, SavedPlan, SavedPlanNode, ToolCallStart, UsageEntry,
 };
 use wc_store::SqliteStore;
 
@@ -55,6 +54,7 @@ impl AgentStore for SqliteAgentStore {
                 decision: record.decision,
                 decided_by: record.decided_by,
                 reason: record.reason,
+                details_json: record.details,
             })
             .await
             .map_err(map_error)?;
@@ -120,6 +120,30 @@ impl AgentStore for SqliteAgentStore {
         })
     }
 
+    async fn append_queued_message(
+        &self,
+        session_id: &str,
+        run_id: Option<&str>,
+        role: &str,
+        content_json: &str,
+        queued_ids: &[i64],
+    ) -> Result<MessageRecord, AgentError> {
+        let row = self
+            .store
+            .append_message_and_consume(session_id, run_id, role, content_json, queued_ids)
+            .await
+            .map_err(map_error)?;
+        Ok(MessageRecord {
+            id: row.id,
+            channel_seq: row.channel_seq,
+            role: row.role,
+            content_json: row.content_json,
+            provider: row.provider,
+            model: row.model,
+            agent_role: row.agent_role,
+        })
+    }
+
     async fn set_run_status(
         &self,
         run_id: &str,
@@ -139,18 +163,30 @@ impl AgentStore for SqliteAgentStore {
             .map_err(map_error)
     }
 
-    async fn record_tool_call(&self, record: ToolCallRecord) -> Result<(), AgentError> {
+    async fn begin_tool_call(&self, start: ToolCallStart) -> Result<String, AgentError> {
         self.store
-            .record_tool_call(
-                &record.id,
-                &record.session_id,
-                record.run_id.as_deref(),
-                &record.tool_name,
-                &record.args_json,
-                &record.risk,
-                &record.status,
-                record.duration_ms,
+            .begin_tool_call(
+                &start.call_id,
+                &start.session_id,
+                start.run_id.as_deref(),
+                &start.tool_name,
+                &start.args_json,
+                &start.risk,
             )
+            .await
+            .map_err(map_error)
+    }
+
+    async fn finish_tool_call(
+        &self,
+        record_id: &str,
+        status: &str,
+        duration_ms: Option<i64>,
+        approval_id: Option<&str>,
+        evidence_id: Option<&str>,
+    ) -> Result<(), AgentError> {
+        self.store
+            .finish_tool_call(record_id, status, duration_ms, approval_id, evidence_id)
             .await
             .map_err(map_error)
     }
@@ -186,6 +222,7 @@ impl AgentStore for SqliteAgentStore {
                 input_tokens: entry.input_tokens,
                 output_tokens: entry.output_tokens,
                 cache_read_tokens: entry.cache_read_tokens,
+                cache_creation_tokens: entry.cache_creation_tokens,
                 cost_usd: entry.cost_usd,
                 price_version: entry.price_version,
                 status: entry.status,
@@ -205,24 +242,17 @@ impl AgentStore for SqliteAgentStore {
                 revision: plan.revision,
                 status: plan.status,
                 analysis: plan.analysis,
-                scope_snapshot_json: plan.scope_snapshot_json,
-                goal_status: plan.goal_status,
-                loop_count: plan.loop_count,
-                goal_criteria_json: plan.goal_criteria_json,
                 nodes: plan
                     .nodes
                     .into_iter()
                     .map(|node| wc_store::NewPlanNode {
                         node_key: node.node_key,
                         title: node.title,
-                        kind: node.kind,
                         status: node.status,
                         depends_on: node.depends_on,
                         tool_hint: node.tool_hint,
-                        acceptance_json: node.acceptance_json,
                         intent_json: node.intent_json,
                         asset_ids: node.asset_ids,
-                        verdict_json: node.verdict_json,
                         attempts: node.attempts,
                         position: node.position,
                     })
@@ -244,45 +274,26 @@ impl AgentStore for SqliteAgentStore {
             .map_err(map_error)
     }
 
-    async fn set_plan_goal(
-        &self,
-        plan_id: &str,
-        goal_status: &str,
-        loop_count: i64,
-    ) -> Result<(), AgentError> {
-        self.store
-            .set_plan_goal(plan_id, goal_status, loop_count)
-            .await
-            .map_err(map_error)
-    }
-
-    async fn add_plan_revision(
-        &self,
-        revision: wc_agent::SavePlanRevision,
-    ) -> Result<(), AgentError> {
-        self.store
-            .add_plan_revision(wc_store::NewPlanRevision {
-                plan_id: revision.plan_id,
-                revision: revision.revision,
-                loop_count: revision.loop_count,
-                reason: revision.reason,
-                gaps: revision.gaps,
-                changes_json: revision.changes_json,
-            })
-            .await
-            .map_err(map_error)
-    }
-
     async fn set_node_status(
         &self,
         plan_id: &str,
         node_key: &str,
         status: &str,
-        verdict_json: Option<&str>,
         attempts: Option<i64>,
     ) -> Result<(), AgentError> {
         self.store
-            .set_node_status(plan_id, node_key, status, verdict_json, attempts)
+            .set_node_status(plan_id, node_key, status, attempts)
+            .await
+            .map_err(map_error)
+    }
+
+    async fn session_in_tree(
+        &self,
+        root_session_id: &str,
+        candidate_session_id: &str,
+    ) -> Result<bool, AgentError> {
+        self.store
+            .session_in_tree(root_session_id, candidate_session_id)
             .await
             .map_err(map_error)
     }
@@ -291,28 +302,22 @@ impl AgentStore for SqliteAgentStore {
         let row = self.store.load_plan(plan_id).await.map_err(map_error)?;
         Ok(row.map(|row| SavedPlan {
             id: row.id,
+            session_id: row.session_id,
             objective: row.objective,
             revision: row.revision,
             status: row.status,
             analysis: row.analysis,
-            scope_snapshot_json: row.scope_snapshot_json,
-            goal_status: row.goal_status,
-            loop_count: row.loop_count,
-            goal_criteria_json: row.goal_criteria_json,
             nodes: row
                 .nodes
                 .into_iter()
                 .map(|node| SavedPlanNode {
                     node_key: node.node_key,
                     title: node.title,
-                    kind: node.kind,
                     status: node.status,
                     depends_on: node.depends_on,
                     tool_hint: node.tool_hint,
-                    acceptance_json: node.acceptance_json,
                     intent_json: node.intent_json,
                     asset_ids: node.asset_ids,
-                    verdict_json: node.verdict_json,
                     attempts: node.attempts,
                     position: node.position,
                 })
@@ -321,14 +326,22 @@ impl AgentStore for SqliteAgentStore {
     }
 
     async fn save_evidence(&self, input: SaveEvidence) -> Result<EvidenceRef, AgentError> {
+        // 证据落到会话所属工作空间：`<workspace>/sessions/<session_id>/evidence/<sha256>`。
+        let evidence_dir = crate::workspaces::evidence_dir_for_session(
+            &self.store,
+            &input.session_id,
+            &self.evidence_dir,
+        )
+        .await;
         let row = self
             .store
             .write_evidence(
-                &self.evidence_dir,
+                &evidence_dir,
                 wc_store::NewEvidence {
                     session_id: input.session_id,
                     run_id: input.run_id,
                     tool_call_id: input.tool_call_id,
+                    node_key: input.node_key,
                     kind: input.kind,
                     bytes: input.bytes,
                     mime: input.mime,
@@ -351,22 +364,6 @@ impl AgentStore for SqliteAgentStore {
     ) -> Result<(), AgentError> {
         self.store
             .attach_tool_evidence(tool_call_id, evidence_id)
-            .await
-            .map_err(map_error)
-    }
-
-    async fn record_evaluation(&self, input: SaveEvaluation) -> Result<(), AgentError> {
-        self.store
-            .record_evaluation(wc_store::NewEvaluation {
-                session_id: input.session_id,
-                run_id: input.run_id,
-                task_id: input.task_id,
-                criterion_id: input.criterion_id,
-                passed: input.passed,
-                evidence_refs: input.evidence_refs,
-                reason: input.reason,
-                source: input.source,
-            })
             .await
             .map_err(map_error)
     }
@@ -419,14 +416,15 @@ impl AgentStore for SqliteAgentStore {
         else {
             return Ok(None);
         };
-        // 证据行里的 path 是 `evidence/<sha256>`，文件落在 evidence_dir 下。
-        let file_name = row
-            .path
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&row.sha256)
-            .to_string();
-        let path = self.evidence_dir.join(file_name);
+        // 新行 path 为绝对物理路径；旧行相对 `evidence/<sha256>` 回落 evidence_dir。
+        let path = {
+            let candidate = std::path::Path::new(row.path.trim());
+            if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                self.evidence_dir.join(&row.sha256)
+            }
+        };
         let bytes = match tokio::fs::read(&path).await {
             Ok(bytes) => bytes,
             Err(_) => return Ok(None),
@@ -520,6 +518,31 @@ impl AgentStore for SqliteAgentStore {
         Ok(rows.into_iter().map(board_finding_to_agent).collect())
     }
 
+    async fn board_list_facts(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<wc_agent::board::ExplorationFact>, AgentError> {
+        let rows = self
+            .store
+            .list_exploration_facts(session_id, 100)
+            .await
+            .map_err(map_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| wc_agent::board::ExplorationFact {
+                id: row.id,
+                node_key: row.node_key,
+                kind: row.kind,
+                fact_type: row.fact_type,
+                content: row.content,
+                asset_ids: row.asset_ids,
+                evidence_ids: row.evidence_ids,
+                source: row.source,
+                created_at: row.created_at,
+            })
+            .collect())
+    }
+
     async fn board_add_finding(
         &self,
         finding: wc_agent::board::NewBoardFinding,
@@ -546,7 +569,7 @@ impl AgentStore for SqliteAgentStore {
         node_key: &str,
         title: &str,
         description: Option<&str>,
-        acceptance: Option<&str>,
+        status: &str,
         owner: Option<&str>,
         position: i64,
     ) -> Result<Option<wc_agent::board::BoardTask>, AgentError> {
@@ -558,10 +581,10 @@ impl AgentStore for SqliteAgentStore {
                 node_key,
                 title,
                 description,
-                acceptance,
+                None,
                 owner,
                 position,
-                "pending",
+                status,
             )
             .await
             .map_err(map_error)?;
@@ -583,7 +606,6 @@ impl AgentStore for SqliteAgentStore {
                 status,
                 result_summary,
                 review_note,
-                Some(status),
             )
             .await
             .map_err(map_error)

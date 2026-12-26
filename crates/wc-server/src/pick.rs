@@ -57,6 +57,12 @@ pub async fn pick_with_os_dialog(
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return Err(
+                "当前环境没有图形界面（DISPLAY/WAYLAND_DISPLAY 均未设置），无法弹出系统对话框；请使用页面内的目录选择器或直接输入路径"
+                    .to_string(),
+            );
+        }
         pick_linux(kind, title, default_name).await
     }
 }
@@ -69,7 +75,8 @@ async fn collect_output(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs),
         command.output(),

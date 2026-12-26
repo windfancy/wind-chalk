@@ -23,7 +23,7 @@ pub async fn get_board(
         .list_finding_reviews(&session.id)
         .await
         .map_err(HttpError::from)?;
-    let findings_json: Vec<Value> = findings
+    let mut findings_json: Vec<Value> = findings
         .iter()
         .map(|finding| {
             reviews
@@ -33,6 +33,146 @@ pub async fn get_board(
                 .unwrap_or_else(|| serde_json::to_value(finding).unwrap_or_default())
         })
         .collect();
+    // 模型审核结论（approval_decisions 里 tool_name=finding_review 且 details 带 finding_id 的最新一条）
+    let decisions = state
+        .store
+        .list_approval_decisions_for_tool(&session.id, "finding_review", 500)
+        .await
+        .unwrap_or_default();
+    let mut latest_verdicts: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
+    for decision in &decisions {
+        if decision.tool_name != "finding_review" {
+            continue;
+        }
+        let Some(details) = decision
+            .details_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        else {
+            continue;
+        };
+        let Some(finding_id) = details.get("finding_id").and_then(Value::as_str) else {
+            continue;
+        };
+        latest_verdicts
+            .entry(finding_id.to_string())
+            .or_insert(details);
+    }
+    for finding in &mut findings_json {
+        if let Some(finding_id) = finding.get("id").and_then(Value::as_str)
+            && let Some(verdict) = latest_verdicts.get(finding_id)
+        {
+            finding["model_verdict"] = verdict.clone();
+        }
+    }
+    // 探索图（0.3.3）：数据共享看板同时展示探索事实与资产覆盖摘要，表单可从资产清单点选锚定。
+    let exploration = crate::exploration::build_exploration(&state.store, &session.id)
+        .await
+        .map_err(|error| HttpError::from(ApiError::new(ErrorCode::Internal, error)))?;
+    let facts = exploration["facts"].clone();
+    let assets: Vec<Value> = state
+        .store
+        .list_session_assets(&session.id, None, 200)
+        .await
+        .map_err(HttpError::from)?
+        .into_iter()
+        .map(|asset| {
+            json!({
+                "id": asset.id,
+                "kind": asset.kind,
+                "value": asset.value,
+                "label": asset.label,
+            })
+        })
+        .collect();
+    // 证据详情（0.3.4）：事实与 finding 引用的证据 id 解析为 ID/SHA256/物理路径/原文入口。
+    let mut evidence_ids: Vec<String> = Vec::new();
+    if let Some(items) = exploration["facts"].as_array() {
+        for fact in items {
+            if let Some(ids) = fact["evidence_ids"].as_array() {
+                for id in ids {
+                    if let Some(id) = id.as_str()
+                        && !evidence_ids.iter().any(|existing| existing == id)
+                    {
+                        evidence_ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for finding in &findings_json {
+        if let Some(ids) = finding["evidence_ids"].as_array() {
+            for id in ids {
+                if let Some(id) = id.as_str()
+                    && !evidence_ids.iter().any(|existing| existing == id)
+                {
+                    evidence_ids.push(id.to_string());
+                }
+            }
+        }
+    }
+    let mut evidence_rows: Vec<Value> = Vec::new();
+    let mut evidence_index: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
+    for id in &evidence_ids {
+        let Ok(Some(row)) = state.store.get_evidence(id).await else {
+            let missing = json!({
+                "id": id,
+                "missing": true,
+                "raw_url": format!("/api/evidence/{id}/raw"),
+            });
+            evidence_index.insert(id.clone(), missing.clone());
+            evidence_rows.push(missing);
+            continue;
+        };
+        let physical = crate::workspaces::evidence_physical_path(&row, &state.paths.data_dir);
+        let detail = json!({
+            "id": row.id,
+            "kind": row.kind,
+            "sha256": row.sha256,
+            "path": row.path,
+            "physical_path": physical.to_string_lossy().replace('\\', "/"),
+            "bytes": row.bytes,
+            "mime": row.mime,
+            "created_at": row.created_at,
+            "raw_url": format!("/api/evidence/{}/raw", row.id),
+            "missing": false,
+        });
+        evidence_index.insert(row.id.clone(), detail.clone());
+        evidence_rows.push(detail);
+    }
+    let attach = |item: &mut Value| {
+        let ids: Vec<String> = item["evidence_ids"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|id| id.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        item["evidence"] = Value::Array(
+            ids.iter()
+                .filter_map(|id| evidence_index.get(id).cloned())
+                .collect(),
+        );
+    };
+    for finding in &mut findings_json {
+        attach(finding);
+    }
+    let mut facts = facts;
+    if let Some(items) = facts.as_array_mut() {
+        for fact in items {
+            attach(fact);
+        }
+    }
+    let coverage = json!({
+        "assets_total": exploration["coverage"]["assets_total"],
+        "covered": exploration["coverage"]["covered"],
+        "uncovered": exploration["coverage"]["uncovered"],
+        "coverage_percent": exploration["coverage"]["coverage_percent"],
+    });
     let run = match session.active_run_id.as_deref() {
         Some(run_id) => state.store.get_run(run_id).await.ok().flatten().map(|row| {
             json!({
@@ -63,7 +203,7 @@ pub async fn get_board(
     );
     let registry = ToolRegistry::builtin_with_ceiling(ceiling);
     let mut tools: Vec<Value> = registry
-        .spec_tuples()
+        .all_spec_tuples()
         .into_iter()
         .filter(|(name, _, _)| !disabled.contains(name))
         .map(|(name, description, _)| {
@@ -115,7 +255,7 @@ pub async fn get_board(
         }
     }
 
-    // 多智能体监测：每个角色的绑定链 + 任务分配/进行中/待验收统计
+    // 多智能体监测：每个角色的绑定链 + 任务分配/进行中/完成统计
     let bindings = state
         .store
         .list_role_bindings()
@@ -146,24 +286,16 @@ pub async fn get_board(
             .copied()
             .filter(|task| task.status == "in_progress" || task.status == "dispatched")
             .collect();
-        let review: Vec<&wc_store::BoardTask> = assigned
-            .iter()
-            .copied()
-            .filter(|task| task.status == "review")
-            .collect();
         let done = assigned.iter().filter(|task| task.status == "done").count();
         let failed = assigned
             .iter()
-            .filter(|task| task.status == "failed" || task.status == "rejected")
+            .filter(|task| task.status == "failed")
             .count();
         let current_task = in_progress
             .first()
-            .or_else(|| review.first())
             .map(|task| json!({"id": task.id, "title": task.title, "status": task.status}));
         let status = if run.is_some()
-            && (role == Role::Planner
-                || (role == Role::Executor && !in_progress.is_empty())
-                || (role == Role::Judge && !review.is_empty()))
+            && (role == Role::Planner || (role == Role::Executor && !in_progress.is_empty()))
         {
             "active"
         } else if current_task.is_some() {
@@ -180,7 +312,6 @@ pub async fn get_board(
             "tasks": {
                 "assigned": assigned.len(),
                 "in_progress": in_progress.len(),
-                "review": review.len(),
                 "done": done,
                 "failed": failed,
             },
@@ -206,6 +337,10 @@ pub async fn get_board(
         "run": run,
         "tasks": tasks,
         "findings": findings_json,
+        "facts": facts,
+        "evidence": evidence_rows,
+        "assets": assets,
+        "coverage": coverage,
         "subagents": state
             .store
             .list_subagents(&session.id)
@@ -272,7 +407,7 @@ pub async fn create_board_task(
     Ok((StatusCode::CREATED, Json(json!({ "task": task }))))
 }
 
-/// `PATCH /api/tasks/{id}`：任务下发 / 状态更新 / 验收（done / rejected）/ 驳回说明。
+/// `PATCH /api/tasks/{id}`：任务下发 / 状态更新 / 结果概要与备注。
 #[derive(Debug, Deserialize)]
 pub struct UpdateTaskBody {
     #[serde(default)]
@@ -303,34 +438,7 @@ pub async fn update_board_task(
     {
         return Err(validation(vec![FieldProblem::new(
             "status",
-            "status 只能是 pending / dispatched / in_progress / review / done / rejected / failed",
-        )]));
-    }
-    let current = state
-        .store
-        .get_board_task(&id)
-        .await
-        .map_err(HttpError::from)?
-        .ok_or_else(|| {
-            HttpError(ApiError::new(
-                ErrorCode::NotFound,
-                format!("任务不存在: {id}"),
-            ))
-        })?;
-    // 验收约束：置为 done（验收通过）或 rejected（驳回）需要任务处于 review（或进行中）
-    if let Some(status) = body.status.as_deref()
-        && matches!(status, "done" | "rejected")
-        && !matches!(
-            current.status.as_str(),
-            "review" | "in_progress" | "dispatched"
-        )
-    {
-        return Err(validation(vec![FieldProblem::new(
-            "status",
-            format!(
-                "当前任务状态为 {}，需先生成/提交验收后再验收或驳回",
-                current.status
-            ),
+            "status 只能是 pending / dispatched / in_progress / done / failed / skipped",
         )]));
     }
     let updated = state
@@ -390,6 +498,12 @@ pub struct CreateFindingBody {
     pub content: String,
     #[serde(default)]
     pub task_id: Option<String>,
+    /// 可选：锚定的资产 id（点选本会话已登记资产；写入探索图锚点与覆盖度）。
+    #[serde(default)]
+    pub asset_ids: Vec<String>,
+    /// 可选：关联证据 id（不传则审核时自动关联本会话最近证据）。
+    #[serde(default)]
+    pub evidence_ids: Vec<String>,
 }
 
 pub async fn create_board_finding(
@@ -405,17 +519,72 @@ pub async fn create_board_finding(
             "情报内容不能为空",
         )]));
     }
+    let invalid = crate::exploration::unknown_asset_ids(&state.store, &session.id, &body.asset_ids)
+        .await
+        .map_err(|error| HttpError::from(ApiError::new(ErrorCode::Internal, error)))?;
+    if !invalid.is_empty() {
+        return Err(validation(vec![FieldProblem::new(
+            "asset_ids",
+            format!("未知资产: {}", invalid.join(", ")),
+        )]));
+    }
     let finding = state
         .store
         .add_board_finding(wc_store::NewBoardFinding {
-            session_id: session.id,
+            session_id: session.id.clone(),
             run_id: session.active_run_id.clone(),
             task_id: body.task_id,
-            kind: body.kind,
+            kind: body.kind.clone(),
             content: content.to_string(),
             source: Some("user".to_string()),
         })
         .await
         .map_err(HttpError::from)?;
-    Ok((StatusCode::CREATED, Json(json!({ "finding": finding }))))
+    let evidence_ids: Vec<String> = body
+        .evidence_ids
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if !evidence_ids.is_empty() {
+        let _ = state
+            .store
+            .update_finding_verification(
+                &finding.id,
+                wc_store::VerificationActor::Human,
+                wc_store::FindingVerificationPatch {
+                    evidence_ids: Some(evidence_ids.clone()),
+                    ..wc_store::FindingVerificationPatch::default()
+                },
+            )
+            .await;
+    }
+    // 人工共享的情报同步进探索图（kind=finding + 锚点），与 agent 的 finding_record 口径一致。
+    let fact = crate::exploration::link_finding(
+        &state.store,
+        crate::exploration::FindingLinkInput {
+            session_id: &session.id,
+            finding_id: &finding.id,
+            fact_type: finding.kind.as_str(),
+            content: &finding.content,
+            node_key: None,
+            asset_ids: &body.asset_ids,
+            evidence_ids: &evidence_ids,
+            source: "user",
+        },
+    )
+    .await
+    .map_err(|error| HttpError::from(ApiError::new(ErrorCode::Internal, error)))?;
+    // finding 创建后自动触发 approver 审核（后台执行，不阻塞响应）。
+    {
+        let review_state = state.clone();
+        let review_finding_id = finding.id.clone();
+        tokio::spawn(async move {
+            crate::approver::auto_review_finding(review_state, review_finding_id).await;
+        });
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "finding": finding, "fact_id": fact.id })),
+    ))
 }

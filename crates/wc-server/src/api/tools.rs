@@ -29,6 +29,9 @@ pub struct SaveCliToolBody {
     pub scope: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
+    /// 不传时沿用已有条目（新条目默认启用）。
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 /// `POST /api/cli-tools`：写入 cli-tools.json（全局或项目级）。
@@ -38,14 +41,19 @@ pub async fn save_cli_tool(
 ) -> Result<(StatusCode, Json<Value>), HttpError> {
     let scope = body.scope.as_deref().unwrap_or("global");
     let cwd = prompts_cwd(body.cwd.as_deref(), None)?;
+    let name = body.name.trim().to_string();
+    let existing =
+        crate::cli_tools::existing_spec(&state.paths, cwd.as_deref(), scope, &name);
     let spec = wc_tools::CliToolSpec {
-        name: body.name.trim().to_string(),
+        name,
         command: body.command.trim().to_string(),
         args: body.args,
         description: body.description,
         risk: body.risk,
         params: body.params,
-        enabled: Some(true),
+        enabled: Some(body.enabled.unwrap_or_else(|| {
+            existing.as_ref().map(|spec| spec.is_enabled()).unwrap_or(true)
+        })),
     };
     let path =
         crate::cli_tools::save(&state.paths, cwd.as_deref(), scope, spec).map_err(|message| {
@@ -104,7 +112,7 @@ pub async fn list_mcp_servers(
                 name: entry.name.clone(),
                 command: entry.command.clone(),
                 args: entry.args.clone(),
-                env: Default::default(),
+                env: entry.env.clone(),
                 url: entry.url.clone(),
                 transport: Some(entry.transport.clone()),
                 headers: entry.headers.clone(),
@@ -182,7 +190,7 @@ pub async fn list_tools(
             .map(|risk| risk.as_str().to_string())
     };
     let builtin: Vec<Value> = registry
-        .spec_tuples()
+        .all_spec_tuples()
         .into_iter()
         .map(|(name, description, _)| {
             let declared = registry.risk_of(&name);

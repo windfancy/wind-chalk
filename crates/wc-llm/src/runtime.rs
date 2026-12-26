@@ -13,7 +13,7 @@ use futures_util::{Stream, StreamExt};
 use serde::de::DeserializeOwned;
 
 use wc_core::profile::ModelProfile;
-use wc_core::profile::Protocol;
+use wc_core::profile::{Pricing, Protocol};
 use wc_core::roles::{Role, RoleBinding, RoleChain, resolve_chain};
 
 use crate::error::LlmError;
@@ -47,6 +47,8 @@ pub struct CallMeta {
     pub model: String,
     pub is_local: bool,
     pub usage: Usage,
+    /// profile 级自定义计价（未配置时按内置目录价估算）。
+    pub pricing: Option<Pricing>,
     /// 降级过程中被跳过/失败的 profile 名（按发生顺序）。
     pub fallbacks: Vec<String>,
 }
@@ -57,6 +59,7 @@ pub struct RoleStream {
     pub profile: String,
     pub model: String,
     pub is_local: bool,
+    pub pricing: Option<Pricing>,
     pub fallbacks: Vec<String>,
     pub stream: ProviderStream,
 }
@@ -70,6 +73,7 @@ impl RoleStream {
             model: self.model.clone(),
             is_local: self.is_local,
             usage,
+            pricing: self.pricing.clone(),
             fallbacks: self.fallbacks.clone(),
         }
     }
@@ -294,6 +298,7 @@ impl ModelRuntime {
                         profile: handle.profile.name.clone(),
                         model: handle.profile.model.clone(),
                         is_local: handle.profile.is_local(),
+                        pricing: handle.profile.pricing.clone(),
                         fallbacks,
                         stream,
                     });
@@ -360,7 +365,7 @@ impl ModelRuntime {
         }
     }
 
-    /// 文本补全（非流式聚合）：用于 compactor / digest / planner / judge / memory 角色。
+    /// 文本补全（非流式聚合）：用于 compactor / digest / planner / approver / memory 角色。
     pub async fn complete_text(
         &self,
         role: Role,
@@ -505,11 +510,15 @@ impl ModelRuntime {
                     }
                 };
                 let mut text = String::new();
+                let mut thinking_chars = 0usize;
                 let mut usage = Usage::default();
                 let mut stream_error: Option<LlmError> = None;
                 while let Some(item) = stream.next().await {
                     match item {
                         Ok(AssistantEvent::TextDelta(delta)) => text.push_str(&delta),
+                        Ok(AssistantEvent::ThinkingDelta(delta)) => {
+                            thinking_chars += delta.chars().count();
+                        }
                         Ok(AssistantEvent::Usage(reported)) => usage = reported,
                         Ok(_) => {}
                         Err(error) => {
@@ -561,23 +570,49 @@ impl ModelRuntime {
                                 model: handle.profile.model.clone(),
                                 is_local: handle.profile.is_local(),
                                 usage,
+                                pricing: handle.profile.pricing.clone(),
                                 fallbacks,
                             },
                         ));
                     }
                     Err(error) => {
-                        let message = error.summary();
+                        // 空正文（常见于思考型模型把 max_output 全花在 reasoning/thinking 上）：
+                        // 给出可操作诊断，而不是笼统的「输出里没有 JSON: 」（空预览）。
+                        let empty_output = text.trim().is_empty();
+                        let message = if empty_output {
+                            let max_text = max_output
+                                .or(handle.profile.max_output)
+                                .map(|value| value.to_string())
+                                .unwrap_or_else(|| "未设置".to_string());
+                            format!(
+                                "模型未输出正文（思考内容 {thinking_chars} 字，output_tokens={}，max_output={max_text}）；请提高该角色 max_output 或关闭思考模式后再试",
+                                usage.output
+                            )
+                        } else {
+                            error.summary()
+                        };
                         tracing::warn!(
                             role = %role,
                             profile = %handle.profile.name,
                             attempt,
+                            thinking_chars,
+                            output_tokens = usage.output,
+                            empty_output,
                             "模型输出不是合法 JSON，准备修复重试"
                         );
                         if attempt == 0 {
-                            messages.push(ChatMessage::assistant(text.clone()));
-                            messages.push(ChatMessage::user(format!(
-                                "上一次输出不是合法 JSON（{message}）。只输出 JSON，不要解释，不要代码围栏。"
-                            )));
+                            // 空正文不要把空 assistant 消息拼进修复请求（部分端点直接 400）。
+                            if !empty_output {
+                                messages.push(ChatMessage::assistant(text.clone()));
+                                messages.push(ChatMessage::user(format!(
+                                    "上一次输出不是合法 JSON（{message}）。请从出错位置修复：确保每个 {{ }} / [ ] 成对闭合、键值之间有冒号、成员之间有逗号且无尾逗号。只输出完整 JSON，不要解释，不要代码围栏。"
+                                )));
+                            } else {
+                                messages.push(ChatMessage::user(
+                                    "上一次只输出了思考内容、没有正文。请直接输出最终 JSON，不要解释，不要代码围栏。"
+                                        .to_string(),
+                                ));
+                            }
                         } else {
                             last_error = Some(LlmError::JsonRepairFailed(message));
                             fallbacks.push(target.profile.clone());
@@ -803,7 +838,8 @@ impl Drop for RecordingStream {
     }
 }
 
-/// 宽松 JSON 解析：剥掉代码围栏、截取第一个 `{`/`[` 到最后一个 `}`/`]`。
+/// 宽松 JSON 解析：剥掉代码围栏、截取第一个 `{`/`[` 到最后一个 `}`/`]`；
+/// 失败时再走一次结构修复（漏写闭合括号、尾逗号、字符串裸换行等 LLM 常见错误）。
 pub fn parse_json_lenient<T: DeserializeOwned>(text: &str) -> Result<T, LlmError> {
     let trimmed = text.trim();
     if let Ok(value) = serde_json::from_str::<T>(trimmed) {
@@ -818,24 +854,388 @@ pub fn parse_json_lenient<T: DeserializeOwned>(text: &str) -> Result<T, LlmError
             if let Ok(value) = serde_json::from_str::<T>(inner) {
                 return Ok(value);
             }
+            if let Some(repaired) = repair_json_structure(inner)
+                && let Ok(value) = serde_json::from_str::<T>(&repaired)
+            {
+                return Ok(value);
+            }
         }
     }
     // 从第一个 { 或 [ 到最后一个 } 或 ]
-    let first = trimmed
-        .find(['{', '['])
-        .ok_or_else(|| LlmError::JsonInvalid(format!("输出里没有 JSON: {}", preview(trimmed))))?;
-    let last = trimmed.rfind(['}', ']']).ok_or_else(|| {
-        LlmError::JsonInvalid(format!("输出里没有 JSON 结束符: {}", preview(trimmed)))
+    let first = trimmed.find(['{', '[']).ok_or_else(|| {
+        if trimmed.is_empty() {
+            LlmError::JsonInvalid("输出为空（没有可解析的 JSON）".to_string())
+        } else {
+            LlmError::JsonInvalid(format!("输出里没有 JSON: {}", preview(trimmed)))
+        }
     })?;
-    if last <= first {
+    let slice = trimmed.rfind(['}', ']']).and_then(|last| {
+        (last > first).then(|| &trimmed[first..=last])
+    });
+    if let Some(slice) = slice {
+        let first_error = match serde_json::from_str::<T>(slice) {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        // 结构修复：用从首个括号到结尾的完整片段（截断缺尾括号时 rfind 会切掉后半段）
+        if let Some(repaired) = repair_json_structure(&trimmed[first..])
+            && let Ok(value) = serde_json::from_str::<T>(&repaired)
+        {
+            return Ok(value);
+        }
         return Err(LlmError::JsonInvalid(format!(
-            "JSON 区间不合法: {}",
-            preview(trimmed)
+            "JSON 解析失败: {first_error}{}",
+            json_error_context(slice, first_error.column())
         )));
     }
-    let slice = &trimmed[first..=last];
-    serde_json::from_str::<T>(slice)
-        .map_err(|error| LlmError::JsonInvalid(format!("JSON 解析失败: {error}")))
+    // 完全没有闭合括号（典型为输出被 max_tokens 截断）：仍尝试按未闭合栈补齐
+    if let Some(repaired) = repair_json_structure(&trimmed[first..])
+        && let Ok(value) = serde_json::from_str::<T>(&repaired)
+    {
+        return Ok(value);
+    }
+    Err(LlmError::JsonInvalid(format!(
+        "输出里没有 JSON 结束符: {}",
+        preview(trimmed)
+    )))
+}
+
+/// 解析失败时附带出错位置前后的片段，便于修复提示定位（而不是只给行列号）。
+fn json_error_context(text: &str, column: usize) -> String {
+    // serde_json 的 column 是行内字节偏移（1 起）；非首行时退化为全局字节位置近似，
+    // 这里按字节边界安全截取前后各约 80 字符。
+    let mut pos = column.saturating_sub(1).min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    let mut start = pos;
+    for _ in 0..80 {
+        if start == 0 {
+            break;
+        }
+        let mut prev = start - 1;
+        while prev > 0 && !text.is_char_boundary(prev) {
+            prev -= 1;
+        }
+        start = prev;
+    }
+    let mut end = pos;
+    for _ in 0..80 {
+        if end >= text.len() {
+            break;
+        }
+        let mut next = (end + 1).min(text.len());
+        while next < text.len() && !text.is_char_boundary(next) {
+            next += 1;
+        }
+        end = next;
+    }
+    let snippet = text[start..end].replace('\n', " ");
+    format!("（出错位置附近：…{snippet}…）")
+}
+
+/// 修复 LLM 常见的 JSON 结构性错误（不改动合法字符串的字面内容）：
+/// - 字符串里的裸换行/制表符等控制字符转义；
+/// - 对象漏写 `}` 后面紧跟兄弟节点（`"acceptance":{...},{"id":...`）时补齐闭合并把逗号移为其父数组分隔符；
+/// - 数组漏写 `]` 后紧跟外层 `}`、EOF 处未闭合的 `{`/`[` 补齐；
+/// - 缺失逗号、尾逗号（`,"` / `,]`）。
+///
+/// 修复结果仍需通过 `serde_json` 解析才算成功；失败返回 `None` 保持原始报错。
+fn repair_json_structure(text: &str) -> Option<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum St {
+        Start,
+        Key,
+        Colon,
+        Value,
+        AfterValue,
+    }
+    struct Frame {
+        kind: char,
+        state: St,
+    }
+
+    fn scan_string(chars: &[char], start: usize, out: &mut String) -> Option<usize> {
+        let mut j = start;
+        out.push('"');
+        j += 1;
+        while j < chars.len() {
+            let c = chars[j];
+            if c == '\\' {
+                out.push(c);
+                j += 1;
+                if j >= chars.len() {
+                    return None;
+                }
+                match chars[j] {
+                    'u' => {
+                        out.push('u');
+                        j += 1;
+                        for _ in 0..4 {
+                            if j >= chars.len() {
+                                return None;
+                            }
+                            out.push(chars[j]);
+                            j += 1;
+                        }
+                    }
+                    other => {
+                        out.push(other);
+                        j += 1;
+                    }
+                }
+                continue;
+            }
+            if c == '"' {
+                out.push('"');
+                return Some(j + 1);
+            }
+            match c {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                _ => out.push(c),
+            }
+            j += 1;
+        }
+        None
+    }
+
+    fn complete_parent(stack: &mut [Frame]) {
+        if let Some(parent) = stack.last_mut() {
+            parent.state = St::AfterValue;
+        }
+    }
+
+    fn parse_scalar(chars: &[char], start: usize, out: &mut String) -> Option<usize> {
+        let first = chars[start];
+        if !matches!(first, '-' | '0'..='9' | 't' | 'f' | 'n') {
+            return None;
+        }
+        let mut j = start;
+        while j < chars.len()
+            && !matches!(chars[j], ',' | '}' | ']' | ' ' | '\t' | '\n' | '\r')
+        {
+            out.push(chars[j]);
+            j += 1;
+        }
+        (j > start).then_some(j)
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut i = 0usize;
+    let mut started = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if !started {
+            if c == '{' || c == '[' {
+                started = true;
+                out.push(c);
+                stack.push(Frame {
+                    kind: c,
+                    state: St::Start,
+                });
+                i += 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if stack.is_empty() {
+            // 根容器已闭合，忽略后续说明文字
+            break;
+        }
+        let kind = stack.last()?.kind;
+        let state = stack.last()?.state;
+        if kind == '{' {
+            match state {
+                St::Start => match c {
+                    '}' => {
+                        out.push('}');
+                        i += 1;
+                        stack.pop();
+                        complete_parent(&mut stack);
+                    }
+                    '"' => {
+                        let end = scan_string(&chars, i, &mut out)?;
+                        stack.last_mut()?.state = St::Colon;
+                        i = end;
+                    }
+                    ',' => i += 1,
+                    _ => return None,
+                },
+                St::Key => match c {
+                    '}' => {
+                        out.push('}');
+                        i += 1;
+                        stack.pop();
+                        complete_parent(&mut stack);
+                    }
+                    '"' => {
+                        let end = scan_string(&chars, i, &mut out)?;
+                        stack.last_mut()?.state = St::Colon;
+                        i = end;
+                    }
+                    // 当前对象漏写 `}`，后面紧跟兄弟节点对象：闭合本对象，补数组分隔逗号，
+                    // 下一轮以父数组 St::Key 状态解析该 `{`（不推进 i）。
+                    '{' => {
+                        if out.ends_with(',') {
+                            out.pop();
+                        }
+                        out.push('}');
+                        stack.pop();
+                        let parent = stack.last_mut()?;
+                        if parent.kind != '[' {
+                            return None;
+                        }
+                        out.push(',');
+                        parent.state = St::Key;
+                    }
+                    _ => return None,
+                },
+                St::Colon => {
+                    if c == ':' {
+                        out.push(':');
+                        stack.last_mut()?.state = St::Value;
+                        i += 1;
+                    } else {
+                        return None;
+                    }
+                }
+                St::Value => match c {
+                    '}' => {
+                        out.push_str("null}");
+                        i += 1;
+                        stack.pop();
+                        complete_parent(&mut stack);
+                    }
+                    '"' => {
+                        i = scan_string(&chars, i, &mut out)?;
+                        complete_parent(&mut stack);
+                    }
+                    '{' | '[' => {
+                        out.push(c);
+                        stack.push(Frame {
+                            kind: c,
+                            state: St::Start,
+                        });
+                        i += 1;
+                    }
+                    _ => {
+                        i = parse_scalar(&chars, i, &mut out)?;
+                        complete_parent(&mut stack);
+                    }
+                },
+                St::AfterValue => match c {
+                    ',' => {
+                        out.push(',');
+                        stack.last_mut()?.state = St::Key;
+                        i += 1;
+                    }
+                    '}' => {
+                        out.push('}');
+                        i += 1;
+                        stack.pop();
+                        complete_parent(&mut stack);
+                    }
+                    // 漏写 `}` 直接遇到外层 `]`（闭合数组）
+                    ']' => {
+                        out.push('}');
+                        stack.pop();
+                        complete_parent(&mut stack);
+                    }
+                    // 漏逗号：补逗号后重解析当前字符
+                    _ if matches!(c, '"' | '{' | '[') || matches!(c, '-' | '0'..='9' | 't' | 'f' | 'n') => {
+                        out.push(',');
+                        stack.last_mut()?.state = St::Key;
+                    }
+                    _ => return None,
+                },
+            }
+        } else {
+            // 数组
+            match state {
+                St::Start | St::Key => match c {
+                    ']' => {
+                        out.push(']');
+                        i += 1;
+                        stack.pop();
+                        complete_parent(&mut stack);
+                    }
+                    // 漏写 `]` 就遇到外层 `}`
+                    '}' => {
+                        out.push(']');
+                        stack.pop();
+                        complete_parent(&mut stack);
+                    }
+                    ',' => i += 1,
+                    '"' => {
+                        i = scan_string(&chars, i, &mut out)?;
+                        complete_parent(&mut stack);
+                    }
+                    '{' | '[' => {
+                        out.push(c);
+                        stack.push(Frame {
+                            kind: c,
+                            state: St::Start,
+                        });
+                        i += 1;
+                    }
+                    _ => {
+                        i = parse_scalar(&chars, i, &mut out)?;
+                        complete_parent(&mut stack);
+                    }
+                },
+                St::AfterValue => match c {
+                    ',' => {
+                        out.push(',');
+                        stack.last_mut()?.state = St::Key;
+                        i += 1;
+                    }
+                    ']' => {
+                        out.push(']');
+                        i += 1;
+                        stack.pop();
+                        complete_parent(&mut stack);
+                    }
+                    '}' => {
+                        out.push(']');
+                        stack.pop();
+                        complete_parent(&mut stack);
+                    }
+                    // 漏逗号：补逗号后重解析当前字符
+                    _ => {
+                        out.push(',');
+                        stack.last_mut()?.state = St::Key;
+                    }
+                },
+                St::Colon | St::Value => return None,
+            }
+        }
+    }
+    if !started {
+        return None;
+    }
+    // EOF 仍未闭合：按栈逆序补齐
+    while let Some(frame) = stack.pop() {
+        out.push(if frame.kind == '{' { '}' } else { ']' });
+    }
+    // 去尾逗号（`,}` / `,]`，可能多层嵌套）
+    loop {
+        let next = out.replace(",}", "}").replace(",]", "]");
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+    Some(out)
 }
 
 fn preview(text: &str) -> String {
@@ -980,6 +1380,7 @@ mod tests {
                 ..wc_core::profile::Caps::default()
             },
             enabled: true,
+            pricing: None,
         }
     }
 
@@ -1295,6 +1696,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn complete_json_reports_empty_body_after_thinking_consumes_budget() {
+        let empty_after_thinking = FakeReply::Events(vec![
+            AssistantEvent::ThinkingDelta("先想一想这个目标应该怎么拆…".into()),
+            AssistantEvent::Usage(Usage {
+                input: 100,
+                output: 2048,
+                cache_read: 0,
+                cache_creation: 0,
+            }),
+            AssistantEvent::Finish {
+                reason: Some("length".to_string()),
+            },
+        ]);
+        let planner = Arc::new(FakeProvider::new(
+            "planner-model",
+            vec![empty_after_thinking.clone(), empty_after_thinking],
+        ));
+        let runtime = ModelRuntime::new(
+            vec![ProfileHandle::new(
+                profile("planner", "planner-model", false),
+                planner.clone(),
+            )],
+            vec![binding(Role::Planner, "planner", &[])],
+            None,
+        );
+        let error = runtime
+            .complete_json::<Simple>(Role::Planner, "sys", "u", Some(2048))
+            .await
+            .expect_err("空正文应失败");
+        let message = error.to_string();
+        assert!(
+            message.contains("模型未输出正文") && message.contains("思考内容"),
+            "{message}"
+        );
+        assert!(matches!(error, LlmError::JsonRepairFailed(_)), "{error:?}");
+        let calls = planner.calls();
+        assert_eq!(calls.len(), 2, "空正文只修复重试一次");
+        let repair = &calls[1].messages;
+        assert_eq!(repair.len(), 3, "system + 原 user + 空正文提示: {repair:?}");
+        assert!(
+            repair
+                .iter()
+                .all(|message| message.role.as_str() != "assistant"),
+            "空正文修复请求不应插入空 assistant 消息: {repair:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_json_accepts_thinking_then_json_body() {
+        let planner = Arc::new(FakeProvider::new(
+            "planner-model",
+            vec![FakeReply::Events(vec![
+                AssistantEvent::ThinkingDelta("想一下".into()),
+                AssistantEvent::TextDelta("{\"answer\":\"42\"}".into()),
+            ])],
+        ));
+        let runtime = ModelRuntime::new(
+            vec![ProfileHandle::new(
+                profile("planner", "planner-model", false),
+                planner,
+            )],
+            vec![binding(Role::Planner, "planner", &[])],
+            None,
+        );
+        let (value, _) = runtime
+            .complete_json::<Simple>(Role::Planner, "sys", "u", None)
+            .await
+            .unwrap();
+        assert_eq!(value.answer, "42");
+    }
+
+    #[tokio::test]
     async fn streaming_respects_role_overrides_and_returns_meta() {
         let provider = Arc::new(FakeProvider::new(
             "pro-model",
@@ -1304,6 +1777,7 @@ mod tests {
                     input: 10,
                     output: 2,
                     cache_read: 0,
+                    cache_creation: 0,
                 }),
             ])],
         ));
@@ -1385,5 +1859,54 @@ mod tests {
         assert_eq!(prose.answer, "c");
         assert!(parse_json_lenient::<Simple>("no json here").is_err());
         assert!(parse_json_lenient::<Simple>("{\"wrong\":1}").is_err());
+    }
+
+    #[test]
+    fn lenient_json_parser_repairs_missing_node_brace_and_trailing_commas() {
+        // 真实 planner 故障形态：T2 在 "acceptance":{...} 后漏写节点的 }（且后面有逗号）
+        let broken = r#"{"objective":"探测","nodes":[{"id":"T1","title":"确认存活","acceptance":{"kind":"manual","criteria":"返回存活结论"}},{"id":"T2","title":"全端口扫描","acceptance":{"kind":"manual","criteria":"返回开放端口清单"},{"id":"T3","title":"指纹识别","acceptance":{"kind":"artifact","path":"artifacts/t.txt","min_bytes":1}}]}"#;
+        let parsed: serde_json::Value = parse_json_lenient(broken).expect("结构修复应成功");
+        let nodes = parsed["nodes"].as_array().expect("nodes 数组");
+        assert_eq!(nodes.len(), 3, "{parsed}");
+        assert_eq!(nodes[0]["id"], "T1");
+        assert_eq!(nodes[1]["id"], "T2");
+        assert_eq!(nodes[2]["id"], "T3");
+        assert_eq!(nodes[1]["acceptance"]["criteria"], "返回开放端口清单");
+        assert_eq!(nodes[2]["acceptance"]["kind"], "artifact");
+        // 漏 `}` 且无逗号
+        let no_comma: serde_json::Value =
+            parse_json_lenient(r#"{"nodes":[{"id":"T1"}{"id":"T2"}]}"#).unwrap();
+        assert_eq!(no_comma["nodes"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn lenient_json_parser_repairs_trailing_comma_truncated_tail_and_raw_newline() {
+        let trailing: serde_json::Value = parse_json_lenient(r#"{"a":[1,2,],}"#).unwrap();
+        assert_eq!(trailing["a"], serde_json::json!([1, 2]));
+        // 被输出预算截断：缺少尾部 } / ]
+        let truncated: serde_json::Value =
+            parse_json_lenient(r#"{"objective":"x","nodes":[{"id":"T1","title":"a""#).unwrap();
+        assert_eq!(truncated["nodes"][0]["title"], "a");
+        // 字符串内裸换行
+        let raw_newline: Simple = parse_json_lenient("{\"answer\":\"a\nb\"}").unwrap();
+        assert_eq!(raw_newline.answer, "a\nb");
+        // 数组元素之间漏逗号
+        let missing_comma: serde_json::Value =
+            parse_json_lenient(r#"{"nodes":[{"id":"T1"},{"id":"T2"}]}"#).unwrap();
+        assert_eq!(missing_comma["nodes"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn lenient_json_parser_repairs_real_production_planner_output() {
+        // 线上 llm_records id=172：模型在 T2/T3 节点漏写 `}`，原实现报 `key must be a string` 导致规划失败。
+        let raw = include_str!("testdata/planner_172_missing_brace.txt");
+        let parsed: serde_json::Value =
+            parse_json_lenient(raw).expect("真实 planner 漏括号输出应可结构修复");
+        let nodes = parsed["nodes"].as_array().expect("nodes 数组");
+        assert!(nodes.len() >= 2, "应恢复出多个节点: {nodes:?}");
+        for node in nodes {
+            assert!(node.get("id").is_some(), "节点缺 id: {node}");
+            assert!(node.get("title").is_some(), "节点缺 title: {node}");
+        }
     }
 }

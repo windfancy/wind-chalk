@@ -248,7 +248,15 @@ impl SqliteStore {
     ) -> Result<Vec<serde_json::Value>> {
         let root = root_session_id.to_string();
         let exclude = exclude_child_session_id.map(str::to_string);
-        let pattern = format!("%{}%", query.trim().replace('%', "\\%"));
+        let trimmed = query.trim();
+        let pattern = format!(
+            "%{}%",
+            trimmed
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        let needle = trimmed.to_lowercase();
         let limit = limit.clamp(1, 100) as i64;
         self.db()
             .run(move |conn| {
@@ -259,7 +267,7 @@ impl SqliteStore {
                      WHERE s.root_session_id = ?1
                        AND (?2 IS NULL OR m.session_id != ?2)
                        AND (m.content_json LIKE ?3 ESCAPE '\\')
-                     ORDER BY m.created_at DESC LIMIT ?4",
+                     ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?4",
                 )?;
                 let rows = stmt.query_map(params![root, exclude, pattern, limit], |row| {
                     Ok((
@@ -274,7 +282,7 @@ impl SqliteStore {
                 for row in rows {
                     let (subagent_id, name, task_id, role, content_json, created_at) = row?;
                     let content = wc_core::redact::scrub_secrets(&content_json);
-                    let excerpt: String = content.chars().take(400).collect();
+                    let excerpt = excerpt_around(&content, &needle, 400);
                     out.push(serde_json::json!({
                         "subagent_id": subagent_id,
                         "name": name,
@@ -301,9 +309,9 @@ impl SqliteStore {
             .run(move |conn| {
                 let mut stmt = conn.prepare(
                     "SELECT role, content_json, created_at FROM (
-                        SELECT id, role, content_json, created_at FROM messages
+                        SELECT rowid AS rid, role, content_json, created_at FROM messages
                         WHERE session_id = ?1 ORDER BY channel_seq DESC LIMIT ?2
-                     ) ORDER BY id ASC",
+                     ) ORDER BY rid ASC",
                 )?;
                 let rows = stmt.query_map(params![child, limit], |row| {
                     Ok((
@@ -327,3 +335,25 @@ impl SqliteStore {
             .await
     }
 }
+
+/// 以首个命中位置为中心截取摘录（未命中则取开头）。
+fn excerpt_around(content: &str, needle: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = content.chars().collect();
+    if chars.len() <= max_chars {
+        return content.to_string();
+    }
+    let hit_char = if needle.is_empty() {
+        None
+    } else {
+        content
+            .to_lowercase()
+            .find(needle)
+            .map(|byte_pos| content[..byte_pos.min(content.len())].chars().count())
+    };
+    let start = match hit_char {
+        Some(hit) => hit.saturating_sub(max_chars / 3),
+        None => 0,
+    };
+    chars.into_iter().skip(start).take(max_chars).collect()
+}
+

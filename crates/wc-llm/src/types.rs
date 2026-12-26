@@ -137,7 +137,8 @@ pub struct ToolSpec {
     pub parameters: serde_json::Value,
 }
 
-/// 用量。
+/// 用量（统一口径：`input` = 未命中缓存的输入，`cache_read` = 缓存命中，
+/// `cache_creation` = 缓存写入，`output` = 输出；各 provider 负责归一化）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     #[serde(default)]
@@ -146,11 +147,19 @@ pub struct Usage {
     pub output: u64,
     #[serde(default)]
     pub cache_read: u64,
+    #[serde(default)]
+    pub cache_creation: u64,
 }
 
 impl Usage {
+    /// 全部计费 token（未命中输入 + 缓存读 + 缓存写 + 输出）。
     pub fn total(&self) -> u64 {
-        self.input + self.output
+        self.input + self.cache_read + self.cache_creation + self.output
+    }
+
+    /// 输入总量（未命中 + 缓存命中 + 缓存写入）。
+    pub fn total_input(&self) -> u64 {
+        self.input + self.cache_read + self.cache_creation
     }
 }
 
@@ -203,6 +212,8 @@ pub trait Provider: Send + Sync {
 #[derive(Debug, Default)]
 pub struct ToolCallAccumulator {
     slots: Vec<ToolCallSlot>,
+    /// 协议 index → 槽位下标（同一 index 被新工具复用时改指向新槽）。
+    index_map: Vec<Option<usize>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -218,20 +229,55 @@ impl ToolCallAccumulator {
     }
 
     /// 应用一个增量。
+    ///
+    /// 按工具 id 归并：同一 id 的增量落到同一槽；若某个 index 已被另一个 id 占用
+    /// （如 Google 每帧重置 index 逐个吐并行 functionCall），为新 id 另开槽位，
+    /// 不再把第二个工具名拼到第一个工具名后面。
     pub fn apply(&mut self, index: usize, id: Option<&str>, name: Option<&str>, args_delta: &str) {
-        if self.slots.len() <= index {
-            self.slots.resize(index + 1, ToolCallSlot::default());
+        let new_id = id.filter(|value| !value.is_empty());
+        if self.index_map.len() <= index {
+            self.index_map.resize(index + 1, None);
         }
-        let slot = &mut self.slots[index];
-        if let Some(id) = id
-            && !id.is_empty()
-        {
-            slot.id = id.to_string();
-        }
+        let target = match new_id {
+            Some(id) => {
+                if let Some(pos) = self.slots.iter().position(|slot| slot.id == id) {
+                    self.index_map[index] = Some(pos);
+                    pos
+                } else {
+                    match self.index_map[index] {
+                        Some(pos) if self.slots[pos].id.is_empty() => {
+                            self.slots[pos].id = id.to_string();
+                            pos
+                        }
+                        Some(pos) if self.slots[pos].id == id => pos,
+                        _ => {
+                            self.slots.push(ToolCallSlot {
+                                id: id.to_string(),
+                                ..ToolCallSlot::default()
+                            });
+                            let pos = self.slots.len() - 1;
+                            self.index_map[index] = Some(pos);
+                            pos
+                        }
+                    }
+                }
+            }
+            None => match self.index_map[index] {
+                Some(pos) => pos,
+                None => {
+                    self.slots.push(ToolCallSlot::default());
+                    let pos = self.slots.len() - 1;
+                    self.index_map[index] = Some(pos);
+                    pos
+                }
+            },
+        };
+        let slot = &mut self.slots[target];
         if let Some(name) = name
             && !name.is_empty()
+            && slot.name.is_empty()
         {
-            slot.name.push_str(name);
+            slot.name = name.to_string();
         }
         slot.arguments.push_str(args_delta);
     }
@@ -312,12 +358,26 @@ mod tests {
     }
 
     #[test]
-    fn accumulator_handles_name_split_across_chunks() {
+    fn accumulator_handles_parallel_tools_reusing_index_zero() {
         let mut accumulator = ToolCallAccumulator::new();
-        accumulator.apply(0, Some("call_x"), Some("gre"), "");
-        accumulator.apply(0, None, Some("p"), "{}");
+        accumulator.apply(0, Some("call_a"), Some("get_time"), "{}");
+        accumulator.apply(0, Some("call_b"), Some("get_weather"), "{\"city\":\"bj\"}");
+        let calls = accumulator.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "get_time");
+        assert_eq!(calls[1].id, "call_b");
+        assert_eq!(calls[1].name, "get_weather");
+        assert_eq!(calls[1].arguments, "{\"city\":\"bj\"}");
+    }
+
+    #[test]
+    fn accumulator_ignores_repeated_name_on_later_chunks() {
+        let mut accumulator = ToolCallAccumulator::new();
+        accumulator.apply(0, Some("call_x"), Some("grep"), "");
+        accumulator.apply(0, None, None, "{\"pattern\":\"x\"}");
         let calls = accumulator.finish();
         assert_eq!(calls[0].name, "grep");
+        assert_eq!(calls[0].arguments, "{\"pattern\":\"x\"}");
     }
 
     #[test]
@@ -329,12 +389,14 @@ mod tests {
     }
 
     #[test]
-    fn usage_total_sums_input_and_output() {
+    fn usage_total_includes_cache_tokens() {
         let usage = Usage {
             input: 10,
             output: 5,
             cache_read: 3,
+            cache_creation: 2,
         };
-        assert_eq!(usage.total(), 15);
+        assert_eq!(usage.total(), 20);
+        assert_eq!(usage.total_input(), 15);
     }
 }

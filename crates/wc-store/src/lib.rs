@@ -15,6 +15,7 @@ pub mod board;
 pub mod chat;
 pub mod db;
 pub mod evidence;
+pub mod exploration;
 pub mod home;
 pub mod llm_records;
 pub mod lock;
@@ -24,6 +25,7 @@ pub mod notify;
 pub mod plans;
 pub mod profiles;
 pub mod questions;
+pub mod resource_states;
 pub mod review;
 pub mod roles;
 pub mod secret;
@@ -31,34 +33,40 @@ pub mod secrets;
 pub mod store_channel;
 pub mod subagents;
 pub mod usage;
+pub mod workspaces;
 
 pub use approvals::{ApprovalDecisionRow, NewApprovalDecision};
 pub use assets::{
-    ASSET_KINDS, AssetFactRow, AssetRow, NewAsset, NewAssetFact, NewTrafficRecord, TrafficRecordRow,
+    ASSET_KINDS, AssetFactRow, AssetGroupRow, AssetRow, NewAsset, NewAssetFact, NewAssetGroup,
+    NewTrafficRecord, TrafficRecordRow,
 };
 pub use attachments::{AttachmentRow, NewAttachment};
 pub use board::{BoardFinding, BoardTask, BoardTaskPatch, NewBoardFinding, NewBoardTask};
 pub use chat::{MessageRow, QueuedInput, RunRow, SessionRow, ToolCallRow};
 pub use db::Db;
 pub use evidence::{EvidenceRow, NewEvidence};
+pub use exploration::{
+    ANCHOR_NODE_TYPES, EDGE_RELS, ExplorationAnchorRow, ExplorationEdgeRow, ExplorationFactRow,
+    FACT_KINDS, NewExplorationAnchor, NewExplorationEdge, NewExplorationFact,
+};
 pub use home::Paths;
 pub use llm_records::{LlmRecordFilter, LlmRecordRow, LlmRecordSummary, NewLlmRecord};
 pub use lock::InstanceLock;
 pub use memory::{MemoryFilter, MemoryRecallRow, MemoryRow, NewMemory};
 pub use notify::{NewNotifyChannel, NotifyChannelPatch, NotifyChannelRow, NotifyDeliveryRow};
-pub use plans::{
-    NewCompaction, NewEvaluation, NewPlan, NewPlanNode, NewPlanRevision, PlanNodeRow, PlanRevisionRow,
-    PlanRow,
-};
+pub use plans::{NewCompaction, NewPlan, NewPlanNode, PlanNodeRow, PlanRow};
 pub use questions::{NewQuestion, QuestionRow};
 pub use review::{
-    FINDING_POE_LEVELS, FINDING_VERIFICATION_STATUSES, FindingReview, FindingVerificationPatch,
-    FindingVerificationRow, NewFindingVerification,
+    FINDING_FIX_STATUSES, FINDING_POE_LEVELS, FINDING_VERIFICATION_STATUSES, FindingEvidence,
+    FindingReview, FindingVerificationPatch, FindingVerificationRow, NewFindingVerification,
+    VerificationActor,
 };
+pub use resource_states::ResourceState;
 pub use secrets::SecretBox;
 pub use store_channel::SqliteStore;
 pub use subagents::{NewSubagent, SUBAGENT_STATUSES, SubagentPatch, SubagentRow};
 pub use usage::{UsageRecord, UsageSummaryRow};
+pub use workspaces::{NewWorkspace, WorkspaceRow};
 
 use wc_core::ErrorCode;
 
@@ -83,6 +91,10 @@ pub enum StoreError {
     Invalid(String),
     #[error("未找到会话: {0}")]
     SessionNotFound(String),
+    #[error("未找到: {0}")]
+    NotFound(String),
+    #[error("冲突: {0}")]
+    Conflict(String),
 }
 
 impl StoreError {
@@ -96,13 +108,22 @@ impl StoreError {
             Self::KeyMismatch(_) => ErrorCode::KeyMismatch,
             Self::Sqlite(_) | Self::Io(_) => ErrorCode::Internal,
             Self::Invalid(_) => ErrorCode::Validation,
-            Self::SessionNotFound(_) => ErrorCode::NotFound,
+            Self::SessionNotFound(_) | Self::NotFound(_) => ErrorCode::NotFound,
+            Self::Conflict(_) => ErrorCode::Conflict,
         }
     }
 
-    /// 转成对外错误信封（消息过脱敏）。
+    /// 转成对外错误信封（消息过脱敏；SQL/IO/迁移细节只进服务端日志，不外泄）。
     pub fn to_api(&self) -> wc_core::ApiError {
-        wc_core::ApiError::new(self.code(), self.to_string())
+        match self {
+            Self::Sqlite(_) | Self::Io(_) | Self::Migration(_) | Self::HomeNotWritable(_) | Self::KeyMismatch(_) => {
+                tracing::error!(error = %self, "存储层内部错误");
+                let error_id = wc_core::ids::new_id("err");
+                wc_core::ApiError::new(self.code(), format!("存储服务内部错误（错误编号 {error_id}），请查看服务端日志"))
+                    .with_error_id(error_id)
+            }
+            _ => wc_core::ApiError::new(self.code(), self.to_string()),
+        }
     }
 }
 

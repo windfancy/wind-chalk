@@ -31,7 +31,7 @@ fn bad_args(message: impl Into<String>) -> ToolOutcome {
     ToolOutcome::failed(wc_core::ErrorCode::ToolArgs, message)
 }
 
-fn headers_map(value: Option<&Value>) -> Vec<(String, String)> {
+pub(crate) fn headers_map(value: Option<&Value>) -> Vec<(String, String)> {
     value
         .and_then(Value::as_object)
         .map(|map| {
@@ -45,13 +45,16 @@ fn headers_map(value: Option<&Value>) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-fn named_session_headers(args: &Value) -> Vec<(String, String)> {
+pub(crate) fn named_session_headers(args: &Value) -> Vec<(String, String)> {
     let mut headers = headers_map(args.get("headers"));
     if let Some(id) = args.get("session_id").and_then(Value::as_str)
         && let Some(session) = sessions().lock().unwrap().get(id)
     {
         for (key, value) in &session.headers {
-            if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(key)) {
+            if !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(key))
+            {
                 headers.push((key.clone(), value.clone()));
             }
         }
@@ -173,7 +176,9 @@ impl Tool for ParamFuzzTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "param_fuzz".into(),
-            description: "对指定 URL 参数发送无害识别探针并用动态清洗差分标记异常响应（不发真实利用载荷）。".into(),
+            description:
+                "对指定 URL 参数发送无害识别探针并用动态清洗差分标记异常响应（不发真实利用载荷）。"
+                    .into(),
             parameters: schema(
                 json!({
                     "url": { "type": "string", "description": "含待测试参数的 URL" },
@@ -214,9 +219,24 @@ impl Tool for ParamFuzzTool {
             .get("similarity_threshold")
             .and_then(Value::as_f64)
             .unwrap_or(0.97);
-        let baseline = match net::http_request(&method, base.as_str(), &headers, None, &cfg, &ctx.cancel, scope.as_ref()).await {
+        let baseline = match net::http_request(
+            &method,
+            base.as_str(),
+            &headers,
+            None,
+            &cfg,
+            &ctx.cancel,
+            scope.as_ref(),
+        )
+        .await
+        {
             Ok(response) => response.body_text(),
-            Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, format!("基线请求失败: {error}")),
+            Err(error) => {
+                return ToolOutcome::failed(
+                    wc_core::ErrorCode::Internal,
+                    format!("基线请求失败: {error}"),
+                );
+            }
         };
         let probes: Vec<String> = args
             .get("probes")
@@ -238,8 +258,16 @@ impl Tool for ParamFuzzTool {
                 .clear()
                 .extend_pairs(base.query_pairs().filter(|(key, _)| key != param))
                 .append_pair(param, probe.as_str());
-            if let Ok(response) =
-                net::http_request(&method, target.as_str(), &headers, None, &cfg, &ctx.cancel, scope.as_ref()).await
+            if let Ok(response) = net::http_request(
+                &method,
+                target.as_str(),
+                &headers,
+                None,
+                &cfg,
+                &ctx.cancel,
+                scope.as_ref(),
+            )
+            .await
             {
                 let text = response.body_text();
                 let diff = comparator::compare(&baseline, &text);
@@ -276,7 +304,8 @@ impl Tool for XssProbeTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "xss_probe".into(),
-            description: "用无害标记检测参数反射与 HTML 上下文转义情况（不注入可执行脚本）。".into(),
+            description: "用无害标记检测参数反射与 HTML 上下文转义情况（不注入可执行脚本）。"
+                .into(),
             parameters: schema(
                 json!({
                     "url": { "type": "string" },
@@ -316,7 +345,17 @@ impl Tool for XssProbeTool {
         let cfg = crate::sec_tools::core::net_config_of(ctx);
         let scope = net::scope_from_env(ctx.env.as_deref());
         let headers = named_session_headers(&args);
-        let response = match net::http_request("GET", target.as_str(), &headers, None, &cfg, &ctx.cancel, scope.as_ref()).await {
+        let response = match net::http_request(
+            "GET",
+            target.as_str(),
+            &headers,
+            None,
+            &cfg,
+            &ctx.cancel,
+            scope.as_ref(),
+        )
+        .await
+        {
             Ok(response) => response,
             Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, error),
         };
@@ -393,7 +432,10 @@ impl Tool for SsrfProbeTool {
         let Ok(callback_parsed) = reqwest::Url::parse(callback) else {
             return bad_args("callback_url 非法");
         };
-        let callback_host = callback_parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let callback_host = callback_parsed
+            .host_str()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if !matches!(callback_host.as_str(), "127.0.0.1" | "::1" | "localhost") {
             return bad_args("callback_url 只允许指向本机回环地址（配合 oob_listener）");
         }
@@ -409,7 +451,17 @@ impl Tool for SsrfProbeTool {
         let cfg = crate::sec_tools::core::net_config_of(ctx);
         let scope = net::scope_from_env(ctx.env.as_deref());
         let headers = named_session_headers(&args);
-        let response = match net::http_request("GET", target.as_str(), &headers, None, &cfg, &ctx.cancel, scope.as_ref()).await {
+        let response = match net::http_request(
+            "GET",
+            target.as_str(),
+            &headers,
+            None,
+            &cfg,
+            &ctx.cancel,
+            scope.as_ref(),
+        )
+        .await
+        {
             Ok(response) => response,
             Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, error),
         };
@@ -520,7 +572,8 @@ impl Tool for SecretScanTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "secret_scan".into(),
-            description: "扫描 URL 响应或已存证据文本中的硬编码密钥/令牌模式（只报告掩码，不利用）。".into(),
+            description:
+                "扫描 URL 响应或已存证据文本中的硬编码密钥/令牌模式（只报告掩码，不利用）。".into(),
             parameters: schema(
                 json!({
                     "url": { "type": "string", "description": "可选：要扫描的 URL" },
@@ -537,7 +590,13 @@ impl Tool for SecretScanTool {
 
     async fn call(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
         let text = if let Some(evidence_id) = args.get("evidence_id").and_then(Value::as_str) {
-            match invoke_env(&ctx.env, "evidence_get", json!({"id": evidence_id, "limit": 100_000})).await {
+            match invoke_env(
+                &ctx.env,
+                "evidence_get",
+                json!({"id": evidence_id, "limit": 100_000}),
+            )
+            .await
+            {
                 Ok(value) => value
                     .get("content")
                     .and_then(Value::as_str)
@@ -548,7 +607,8 @@ impl Tool for SecretScanTool {
         } else if let Some(url) = args.get("url").and_then(Value::as_str) {
             let cfg = crate::sec_tools::core::net_config_of(ctx);
             let scope = net::scope_from_env(ctx.env.as_deref());
-            match net::http_request("GET", url, &[], None, &cfg, &ctx.cancel, scope.as_ref()).await {
+            match net::http_request("GET", url, &[], None, &cfg, &ctx.cancel, scope.as_ref()).await
+            {
                 Ok(response) => response.body_text(),
                 Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, error),
             }
@@ -558,9 +618,18 @@ impl Tool for SecretScanTool {
         let patterns: [(&str, &str); 6] = [
             ("aws_access_key", r"AKIA[0-9A-Z]{16}"),
             ("github_token", r"gh[pousr]_[A-Za-z0-9_]{20,}"),
-            ("private_key", r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
-            ("jwt", r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
-            ("api_key_kv", r#"(?i)(api[_-]?key|secret|password)\s*[:=]\s*['"]?[A-Za-z0-9_\-]{12,}"#),
+            (
+                "private_key",
+                r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
+            ),
+            (
+                "jwt",
+                r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+            ),
+            (
+                "api_key_kv",
+                r#"(?i)(api[_-]?key|secret|password)\s*[:=]\s*['"]?[A-Za-z0-9_\-]{12,}"#,
+            ),
             ("slack_token", r"xox[baprs]-[A-Za-z0-9-]{10,}"),
         ];
         let mut findings = Vec::new();
@@ -582,7 +651,11 @@ impl Tool for SecretScanTool {
     }
 }
 
-async fn invoke_env(env: &Option<Arc<dyn crate::env::ToolEnv>>, action: &str, args: Value) -> Result<Value, String> {
+async fn invoke_env(
+    env: &Option<Arc<dyn crate::env::ToolEnv>>,
+    action: &str,
+    args: Value,
+) -> Result<Value, String> {
     let Some(env) = env.as_ref() else {
         return Err("工具运行环境未装配".into());
     };
@@ -636,7 +709,8 @@ impl Tool for OobListenerTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "oob_listener".into(),
-            description: "自研轻量带外 HTTP 监听（默认仅绑定 127.0.0.1 高端口），记录 SSRF/回连命中。".into(),
+            description:
+                "自研轻量带外 HTTP 监听（默认仅绑定 127.0.0.1 高端口），记录 SSRF/回连命中。".into(),
             parameters: schema(
                 json!({
                     "action": { "type": "string", "description": "start / stop / status / hits" },
@@ -764,7 +838,11 @@ impl Tool for PocRunnerTool {
     }
 
     async fn call(&self, ctx: &ToolContext, args: Value) -> ToolOutcome {
-        let Some(purpose) = args.get("purpose").and_then(Value::as_str).filter(|text| !text.trim().is_empty()) else {
+        let Some(purpose) = args
+            .get("purpose")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        else {
             return bad_args("缺少审计目的 purpose");
         };
         let Some(url) = args.get("url").and_then(Value::as_str) else {
@@ -775,7 +853,8 @@ impl Tool for PocRunnerTool {
             .and_then(Value::as_str)
             .unwrap_or("GET")
             .to_ascii_uppercase();
-        if !["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"].contains(&method.as_str()) {
+        if !["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"].contains(&method.as_str())
+        {
             return bad_args("不支持的 HTTP 方法");
         }
         let mut cfg = crate::sec_tools::core::net_config_of(ctx);
@@ -784,8 +863,21 @@ impl Tool for PocRunnerTool {
         }
         let scope = net::scope_from_env(ctx.env.as_deref());
         let headers = headers_map(args.get("headers"));
-        let body = args.get("body").and_then(Value::as_str).map(|text| text.as_bytes().to_vec());
-        let response = match net::http_request(&method, url, &headers, body, &cfg, &ctx.cancel, scope.as_ref()).await {
+        let body = args
+            .get("body")
+            .and_then(Value::as_str)
+            .map(|text| text.as_bytes().to_vec());
+        let response = match net::http_request(
+            &method,
+            url,
+            &headers,
+            body,
+            &cfg,
+            &ctx.cancel,
+            scope.as_ref(),
+        )
+        .await
+        {
             Ok(response) => response,
             Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, error),
         };
@@ -826,14 +918,19 @@ mod tests {
     async fn session_manage_set_get_list_remove() {
         let ctx = ToolContext::new(".");
         let set = SessionManageTool
-            .call(&ctx, json!({"action": "set", "session_id": "sess_1", "headers": {"Cookie": "a=b"}}))
+            .call(
+                &ctx,
+                json!({"action": "set", "session_id": "sess_1", "headers": {"Cookie": "a=b"}}),
+            )
             .await;
         assert!(set.is_ok(), "{}", set.output);
         let get = SessionManageTool
             .call(&ctx, json!({"action": "get", "session_id": "sess_1"}))
             .await;
         assert!(get.output.contains("Cookie"));
-        let list = SessionManageTool.call(&ctx, json!({"action": "list"})).await;
+        let list = SessionManageTool
+            .call(&ctx, json!({"action": "list"}))
+            .await;
         assert!(list.output.contains("sess_1"));
         let removed = SessionManageTool
             .call(&ctx, json!({"action": "remove", "session_id": "sess_1"}))
@@ -849,7 +946,10 @@ mod tests {
             .await;
         assert_eq!(no_purpose.status, ToolStatus::Failed);
         let bad_method = PocRunnerTool
-            .call(&ctx, json!({"method": "TRACE", "url": "https://example.com", "purpose": "验证"}))
+            .call(
+                &ctx,
+                json!({"method": "TRACE", "url": "https://example.com", "purpose": "验证"}),
+            )
             .await;
         assert_eq!(bad_method.status, ToolStatus::Failed);
     }
@@ -861,7 +961,9 @@ mod tests {
             .call(&ctx, json!({"action": "start", "bind": "0.0.0.0"}))
             .await;
         assert_eq!(bad.status, ToolStatus::Failed);
-        let status = OobListenerTool.call(&ctx, json!({"action": "status"})).await;
+        let status = OobListenerTool
+            .call(&ctx, json!({"action": "status"}))
+            .await;
         assert!(status.is_ok());
     }
 }

@@ -6,7 +6,7 @@
 //! 本地相关行为（§4.8.1）：
 //! - 空 `api_key` 合法（不发 `Authorization` 头）；
 //! - `profile.params`（如 `num_ctx`）原样并入请求体顶层；
-//! - 超时按 profile（本地默认 5s / 300s / 1800s）；
+//! - 超时按 profile（本地默认 5s / 120s / 300s）；
 //! - 并发由 profile 的 concurrency 控制（本地默认 1）。
 
 use std::sync::Arc;
@@ -386,7 +386,7 @@ fn parse_data(value: &Value) -> Result<Vec<AssistantEvent>, LlmError> {
 }
 
 fn parse_usage(usage: &Value) -> Usage {
-    let input = usage
+    let input_total = usage
         .get("prompt_tokens")
         .and_then(|value| value.as_u64())
         .unwrap_or(0);
@@ -405,10 +405,30 @@ fn parse_usage(usage: &Value) -> Usage {
                 .and_then(|value| value.as_u64())
         })
         .unwrap_or(0);
+    let cache_creation = usage
+        .get("prompt_tokens_details")
+        .and_then(|details| details.get("cache_creation_tokens"))
+        .and_then(|value| value.as_u64())
+        .or_else(|| {
+            usage
+                .get("prompt_cache_write_tokens")
+                .and_then(|value| value.as_u64())
+        })
+        .unwrap_or(0);
+    // 统一口径：input 只记未命中缓存的输入。
+    let input = usage
+        .get("prompt_cache_miss_tokens")
+        .and_then(|value| value.as_u64())
+        .unwrap_or_else(|| {
+            input_total
+                .saturating_sub(cache_read)
+                .saturating_sub(cache_creation)
+        });
     Usage {
         input,
         output,
         cache_read,
+        cache_creation,
     }
 }
 
@@ -449,6 +469,7 @@ mod tests {
                 ..Caps::default()
             },
             enabled: true,
+            pricing: None,
         }
     }
 
@@ -515,9 +536,10 @@ mod tests {
         assert!(events.contains(&AssistantEvent::TextDelta("Hello".into())));
         assert!(events.contains(&AssistantEvent::ThinkingDelta("thinking...".into())));
         assert!(events.contains(&AssistantEvent::Usage(Usage {
-            input: 11,
+            input: 8,
             output: 7,
-            cache_read: 3
+            cache_read: 3,
+            cache_creation: 0
         })));
         assert!(events.iter().any(|event| matches!(
             event,
@@ -887,8 +909,18 @@ mod tests {
             "completion_tokens": 20,
             "prompt_cache_hit_tokens": 60
         }));
-        assert_eq!(usage.input, 100);
+        assert_eq!(usage.input, 40, "input 只记未命中缓存的输入");
         assert_eq!(usage.output, 20);
         assert_eq!(usage.cache_read, 60);
+        assert_eq!(usage.cache_creation, 0);
+
+        let with_write = parse_usage(&json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "prompt_tokens_details": { "cached_tokens": 30, "cache_creation_tokens": 20 }
+        }));
+        assert_eq!(with_write.input, 50);
+        assert_eq!(with_write.cache_read, 30);
+        assert_eq!(with_write.cache_creation, 20);
     }
 }

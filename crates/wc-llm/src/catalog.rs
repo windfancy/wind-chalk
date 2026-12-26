@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use wc_core::profile::{CacheMode, Caps};
+use wc_core::profile::{CacheMode, Caps, Pricing};
 
 use crate::types::Usage;
 
@@ -16,12 +16,15 @@ pub const CATALOG_VERSION: &str = "2026-12-01";
 /// 未知模型的默认窗口（§4.6）。
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 32_000;
 
-/// 价格（USD / 1M token）。
+/// 价格（USD / 1M token）；四栏对应未命中输入 / 输出 / 缓存命中 / 缓存写入。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Price {
     pub input_per_million: f64,
     pub output_per_million: f64,
     pub cache_read_per_million: f64,
+    /// 缓存写入价；缺省按 `input_per_million` 兜底。
+    #[serde(default)]
+    pub cache_write_per_million: Option<f64>,
 }
 
 /// 目录条目。
@@ -58,6 +61,7 @@ const ENTRIES: &[ModelEntry] = &[
             input_per_million: 0.27,
             output_per_million: 1.10,
             cache_read_per_million: 0.07,
+            cache_write_per_million: Some(0.27),
         }),
     },
     ModelEntry {
@@ -74,6 +78,7 @@ const ENTRIES: &[ModelEntry] = &[
             input_per_million: 0.55,
             output_per_million: 2.19,
             cache_read_per_million: 0.14,
+            cache_write_per_million: Some(0.55),
         }),
     },
     ModelEntry {
@@ -90,6 +95,7 @@ const ENTRIES: &[ModelEntry] = &[
             input_per_million: 2.00,
             output_per_million: 8.00,
             cache_read_per_million: 0.50,
+            cache_write_per_million: Some(2.0),
         }),
     },
     ModelEntry {
@@ -106,6 +112,7 @@ const ENTRIES: &[ModelEntry] = &[
             input_per_million: 3.00,
             output_per_million: 15.00,
             cache_read_per_million: 0.30,
+            cache_write_per_million: Some(3.75),
         }),
     },
     ModelEntry {
@@ -122,6 +129,7 @@ const ENTRIES: &[ModelEntry] = &[
             input_per_million: 15.00,
             output_per_million: 75.00,
             cache_read_per_million: 1.50,
+            cache_write_per_million: Some(18.75),
         }),
     },
     ModelEntry {
@@ -138,6 +146,7 @@ const ENTRIES: &[ModelEntry] = &[
             input_per_million: 1.25,
             output_per_million: 10.00,
             cache_read_per_million: 0.31,
+            cache_write_per_million: Some(1.25),
         }),
     },
     ModelEntry {
@@ -154,6 +163,7 @@ const ENTRIES: &[ModelEntry] = &[
             input_per_million: 0.30,
             output_per_million: 2.50,
             cache_read_per_million: 0.075,
+            cache_write_per_million: Some(0.3),
         }),
     },
     ModelEntry {
@@ -200,18 +210,42 @@ pub fn caps_of(entry: &ModelEntry) -> Caps {
     }
 }
 
-/// 估算一次调用的成本（USD）；未定价模型返回 `None`。
+/// 估算一次调用的成本（内置目录价；未定价模型返回 `None`）。
+///
+/// `Usage` 已由 provider 归一化：`input` 为未命中缓存的输入，不再从中重复扣减缓存命中。
 pub fn estimate_cost(model: &str, usage: &Usage) -> Option<(f64, &'static str)> {
     let entry = lookup(model)?;
     let price = entry.price?;
-    let per_million = 1_000_000.0;
-    let cached = usage.cache_read.min(usage.input);
-    let fresh_input = usage.input.saturating_sub(cached);
-    let cost = (fresh_input as f64 * price.input_per_million
-        + cached as f64 * price.cache_read_per_million
+    let cache_write = price
+        .cache_write_per_million
+        .unwrap_or(price.input_per_million);
+    let cost = (usage.input as f64 * price.input_per_million
+        + usage.cache_read as f64 * price.cache_read_per_million
+        + usage.cache_creation as f64 * cache_write
         + usage.output as f64 * price.output_per_million)
-        / per_million;
+        / 1_000_000.0;
     Some(((cost * 1_000_000.0).round() / 1_000_000.0, CATALOG_VERSION))
+}
+
+/// 按 profile 自定义计价或内置目录价估算成本；两者都未定价时返回 `None`。
+///
+/// 返回 `(cost, price_version)`，`price_version` 为 `"profile"` 或内置目录版本。
+pub fn estimate_cost_with_pricing(
+    model: &str,
+    usage: &Usage,
+    pricing: Option<&Pricing>,
+) -> Option<(f64, String)> {
+    if let Some(pricing) = pricing
+        && pricing.is_priced()
+    {
+        let cost = (usage.input as f64 * pricing.input_cache_miss.unwrap_or(0.0)
+            + usage.cache_read as f64 * pricing.input_cache_hit.unwrap_or(0.0)
+            + usage.cache_creation as f64 * pricing.cache_write.unwrap_or(0.0)
+            + usage.output as f64 * pricing.output.unwrap_or(0.0))
+            / 1_000_000.0;
+        return Some(((cost * 1_000_000.0).round() / 1_000_000.0, "profile".to_string()));
+    }
+    estimate_cost(model, usage).map(|(cost, version)| (cost, version.to_string()))
 }
 
 /// 未知模型时用的窗口。
@@ -247,27 +281,66 @@ mod tests {
             input: 1_000_000,
             output: 0,
             cache_read: 0,
+            cache_creation: 0,
         };
         let (cost, version) = estimate_cost("deepseek-chat", &usage).unwrap();
         assert!((cost - 0.27).abs() < 1e-6, "{cost}");
         assert_eq!(version, CATALOG_VERSION);
 
-        // 命中缓存的部分按 cache_read 价（更便宜）
+        // 命中缓存的部分按 cache_read 价（更便宜）；input 只含未命中输入，不重复扣减
         let cached = Usage {
-            input: 1_000_000,
+            input: 0,
             output: 0,
             cache_read: 1_000_000,
+            cache_creation: 0,
         };
         let (cost_cached, _) = estimate_cost("deepseek-chat", &cached).unwrap();
-        assert!(cost_cached < 0.27, "缓存命中应更便宜: {cost_cached}");
+        assert!((cost_cached - 0.07).abs() < 1e-6, "缓存命中价: {cost_cached}");
 
         let output_only = Usage {
             input: 0,
             output: 1_000_000,
             cache_read: 0,
+            cache_creation: 0,
         };
         let (cost_out, _) = estimate_cost("deepseek-chat", &output_only).unwrap();
         assert!((cost_out - 1.10).abs() < 1e-6, "{cost_out}");
+
+        let with_write = Usage {
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_creation: 1_000_000,
+        };
+        let (cost_write, _) = estimate_cost("deepseek-chat", &with_write).unwrap();
+        assert!((cost_write - 0.27).abs() < 1e-6, "缓存写入价: {cost_write}");
+    }
+
+    #[test]
+    fn profile_pricing_overrides_catalog_and_reports_unpriced() {
+        let usage = Usage {
+            input: 1_000_000,
+            output: 1_000_000,
+            cache_read: 1_000_000,
+            cache_creation: 1_000_000,
+        };
+        let pricing = Pricing {
+            currency: "CNY".into(),
+            input_cache_hit: Some(0.1),
+            input_cache_miss: Some(1.0),
+            cache_write: Some(2.0),
+            output: Some(3.0),
+        };
+        let (cost, version) =
+            estimate_cost_with_pricing("unknown-model", &usage, Some(&pricing)).unwrap();
+        assert!((cost - 6.1).abs() < 1e-6, "{cost}");
+        assert_eq!(version, "profile");
+        assert!(estimate_cost_with_pricing("unknown-model", &usage, None).is_none());
+        let incomplete = Pricing {
+            output: None,
+            ..pricing.clone()
+        };
+        assert!(estimate_cost_with_pricing("deepseek-chat", &usage, Some(&incomplete)).is_some());
     }
 
     #[test]

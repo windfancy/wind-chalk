@@ -178,6 +178,7 @@ mod tests {
         assert_eq!(policy.max_retries, 3);
         assert_eq!(policy.backoff_base, Duration::from_secs(1));
         let local = HttpPolicy::new(Timeouts::local_default());
-        assert_eq!(local.timeouts.first_byte_s, 300);
+        assert_eq!(local.timeouts.first_byte_s, 120);
+        assert_eq!(local.timeouts.total_s, 300);
     }
 }

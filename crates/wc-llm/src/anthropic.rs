@@ -274,6 +274,11 @@ fn parse_anthropic(
                     .get("cache_read_input_tokens")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(guard.cache_read);
+                // Anthropic 的 input_tokens 本就不含缓存读写，统一口径直接保留。
+                guard.cache_creation = usage_value
+                    .get("cache_creation_input_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(guard.cache_creation);
             }
         }
         "content_block_start" => {
@@ -407,6 +412,7 @@ mod tests {
                 ..Caps::default()
             },
             enabled: true,
+            pricing: None,
         }
     }
 
@@ -533,7 +539,8 @@ mod tests {
             AssistantEvent::Usage(Usage {
                 input: 21,
                 output: 9,
-                cache_read: 5
+                cache_read: 5,
+                cache_creation: 0
             })
         )));
 

@@ -70,6 +70,22 @@ fn harness() -> Harness {
     }
 }
 
+/// 纯 executor 行为测试关闭 planner：planner 失败现在会直接终止 run（不再降级无计划运行），
+/// 固定文本 mock 返回的不是合法计划 JSON，不能作为 executor 用例的前置。
+async fn disable_planning(harness: &Harness) {
+    let response = harness
+        .app
+        .clone()
+        .oneshot(put_json(
+            harness,
+            "/api/settings",
+            json!({ "patch": { "planning.enabled": false } }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{}", body_text(response).await);
+}
+
 async fn body_text(response: axum::response::Response) -> String {
     let bytes = response
         .into_body()
@@ -464,6 +480,26 @@ fn delete_req(harness: &Harness, path: &str) -> Request<Body> {
         .header("x-wc-csrf", csrf(harness))
         .body(Body::empty())
         .unwrap()
+}
+
+/// 测试用：把目录绑定为工作空间并返回 id（会话创建/改 cwd 只接受已绑定工作空间）。
+async fn bind_workspace_for_test(harness: &Harness, dir: &std::path::Path) -> i64 {
+    let root = wc_server::workspaces::normalize_dir_text(&dir.to_string_lossy());
+    if let Ok(Some(row)) = harness.state.store.get_workspace_by_path(&root).await {
+        return row.id;
+    }
+    let name = format!("ws_{}", root.replace([':', '/', '\\'], "_"));
+    harness
+        .state
+        .store
+        .create_workspace(wc_store::NewWorkspace {
+            name,
+            root_path: root,
+            description: None,
+        })
+        .await
+        .unwrap()
+        .id
 }
 
 #[tokio::test]
@@ -1026,6 +1062,7 @@ async fn poll_channel(harness: &Harness, session_id: &str, needle: &str) -> Vec<
 #[tokio::test]
 async fn end_to_end_run_streams_and_completes_through_http() {
     let harness = harness();
+    disable_planning(&harness).await;
     let base_url = start_mock_provider(concat!(
         "data: {\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n",
         "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
@@ -1108,7 +1145,7 @@ async fn end_to_end_run_streams_and_completes_through_http() {
         .oneshot(post_json(
             &harness,
             "/api/sessions",
-            json!({ "title": "e2e", "cwd": workdir.to_string_lossy() }),
+            json!({ "title": "e2e", "workspace_id": bind_workspace_for_test(&harness, &workdir).await }),
         ))
         .await
         .unwrap();
@@ -1148,7 +1185,7 @@ async fn end_to_end_run_streams_and_completes_through_http() {
     assert_eq!(done["payload"]["usage"]["input"], 12);
     assert_eq!(done["payload"]["usage"]["output"], 2);
 
-    // 消息：用户 + 助手回复
+    // 消息：用户 + 助手回复 + 完成报告
     let history = body_json(
         harness
             .app
@@ -1159,10 +1196,18 @@ async fn end_to_end_run_streams_and_completes_through_http() {
     )
     .await;
     let rows = history["messages"].as_array().unwrap();
-    assert_eq!(rows.len(), 2, "{history}");
+    assert_eq!(rows.len(), 3, "{history}");
     assert_eq!(rows[0]["role"], "user");
     assert_eq!(rows[1]["role"], "assistant");
     assert_eq!(rows[1]["content"]["text"], "hello world");
+    // 完成报告消息：kind + 结构化载荷齐全（前端据此渲染报告卡片）
+    assert_eq!(rows[2]["role"], "assistant");
+    assert_eq!(rows[2]["content"]["kind"], "run_report");
+    assert_eq!(rows[2]["content"]["report"]["outcome"], "completed");
+    assert!(rows[2]["content"]["report"]["conclusion"]
+        .as_str()
+        .unwrap()
+        .contains("运行已完成"));
 
     // 会话状态：active_run_id 释放、running=false
     let session = body_json(
@@ -1179,8 +1224,237 @@ async fn end_to_end_run_streams_and_completes_through_http() {
 }
 
 #[tokio::test]
+async fn session_report_endpoint_regenerates_report_for_history() {
+    let harness = harness();
+    disable_planning(&harness).await;
+    let base_url = start_mock_provider(concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ))
+    .await;
+    let profile = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/model-profiles",
+            json!({
+                "name": "local-mock-report",
+                "protocol": "openai",
+                "preset": "llama_cpp",
+                "base_url": base_url,
+                "model": "mock-model",
+                "context_window": 32768,
+                "model_max_context": 32768,
+                "caps": { "cache": "automatic" }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(profile.status(), StatusCode::CREATED, "{}", body_text(profile).await);
+    let profile_id = body_json(profile).await["profile"]["id"]
+        .as_i64()
+        .unwrap();
+    harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/model-profiles/{profile_id}/activate"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+
+    let workdir = harness.state.paths.home.join("work");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let created = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/sessions",
+            json!({ "title": "report", "workspace_id": bind_workspace_for_test(&harness, &workdir).await }),
+        ))
+        .await
+        .unwrap();
+    let session_id = body_json(created).await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let posted = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({ "content": "say hello" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(posted.status(), StatusCode::CREATED, "{}", body_text(posted).await);
+    poll_channel(&harness, &session_id, "done").await;
+
+    // 补生成报告：确定性汇总已落库数据，不额外调用模型
+    let regenerated = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/report"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        regenerated.status(),
+        StatusCode::CREATED,
+        "{}",
+        body_text(regenerated).await
+    );
+    let regenerated = body_json(regenerated).await;
+    assert_eq!(regenerated["kind"], "run_report");
+    assert_eq!(regenerated["report"]["regenerated"], true);
+    assert_eq!(regenerated["report"]["outcome"], "completed");
+    assert_eq!(regenerated["report"]["objective"], "say hello");
+    assert!(regenerated["report"]["conclusion"]
+        .as_str()
+        .unwrap()
+        .contains("运行已完成"));
+    assert!(regenerated["message_id"].is_i64());
+
+    // 消息列表里现在有两条报告消息（原运行 + 补生成），都能渲染成卡片
+    let history = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get(&format!("/api/sessions/{session_id}/messages")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let rows = history["messages"].as_array().unwrap();
+    let reports: Vec<_> = rows
+        .iter()
+        .filter(|row| row["content"]["kind"] == "run_report")
+        .collect();
+    assert_eq!(reports.len(), 2, "{history}");
+    assert_eq!(reports[1]["content"]["report"]["regenerated"], true);
+}
+
+#[tokio::test]
+async fn asset_graph_endpoint_aggregates_assets_facts_and_groups() {
+    let harness = harness();
+    // 两个资产：只有一个进资产组
+    let in_group = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(post_json(
+                &harness,
+                "/api/assets",
+                json!({ "kind": "endpoint", "value": "https://example.com/admin", "label": "管理后台" }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let asset_id = in_group["asset"]["id"].as_str().unwrap().to_string();
+    let fact = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/assets/{asset_id}/facts"),
+            json!({ "fact_type": "fingerprint", "value": "nginx/1.24" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(fact.status(), StatusCode::CREATED);
+    let other = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(post_json(
+                &harness,
+                "/api/assets",
+                json!({ "kind": "ip", "value": "10.9.9.9" }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let other_id = other["asset"]["id"].as_str().unwrap().to_string();
+
+    // 全库视图：两个资产 + 资产事实
+    let graph = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get("/api/asset-graph"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let assets = graph["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 2, "{graph}");
+    let asset_facts = graph["asset_facts"].as_array().unwrap();
+    assert_eq!(asset_facts.len(), 1, "{graph}");
+    assert_eq!(asset_facts[0]["asset_id"], asset_id);
+    assert_eq!(asset_facts[0]["value"], "nginx/1.24");
+    assert!(graph["groups"].is_array());
+    assert!(graph["anchors"].is_array());
+    assert!(graph["facts"].is_array());
+    assert!(graph["edges"].is_array());
+
+    // 按资产组过滤：只返回组内资产及其事实
+    let group = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(post_json(
+                &harness,
+                "/api/asset-groups",
+                json!({ "name": "图组" }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let group_id = group["group"]["id"].as_str().unwrap().to_string();
+    harness
+        .app
+        .clone()
+        .oneshot(put_json(
+            &harness,
+            &format!("/api/asset-groups/{group_id}/members"),
+            json!({ "asset_ids": [asset_id] }),
+        ))
+        .await
+        .unwrap();
+    let filtered = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get(&format!("/api/asset-graph?group_ids={group_id}")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let filtered_assets = filtered["assets"].as_array().unwrap();
+    assert_eq!(filtered_assets.len(), 1, "{filtered}");
+    assert_eq!(filtered_assets[0]["id"], asset_id);
+    assert!(!filtered_assets.iter().any(|asset| asset["id"] == other_id));
+    assert_eq!(filtered["asset_facts"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["selected_groups"], json!([group_id]));
+}
+
+#[tokio::test]
 async fn sse_streams_transient_delta_frames_without_event_id() {
     let harness = harness();
+    disable_planning(&harness).await;
     let base_url = start_mock_provider(concat!(
         "data: {\"choices\":[{\"delta\":{\"content\":\"streamed\"}}]}\n\n",
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -1239,7 +1513,7 @@ async fn sse_streams_transient_delta_frames_without_event_id() {
             .oneshot(post_json(
                 &harness,
                 "/api/sessions",
-                json!({ "cwd": workdir.to_string_lossy() }),
+                json!({ "workspace_id": bind_workspace_for_test(&harness, &workdir).await }),
             ))
             .await
             .unwrap(),
@@ -1528,6 +1802,7 @@ async fn roles_endpoint_validates_bindings_and_reports_chains() {
 #[tokio::test]
 async fn usage_endpoint_reports_role_rows_and_local_share_after_a_run() {
     let harness = harness();
+    disable_planning(&harness).await;
     let base_url = start_mock_provider(concat!(
         "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -1578,7 +1853,7 @@ async fn usage_endpoint_reports_role_rows_and_local_share_after_a_run() {
             .oneshot(post_json(
                 &harness,
                 "/api/sessions",
-                json!({ "cwd": workdir.to_string_lossy() }),
+                json!({ "workspace_id": bind_workspace_for_test(&harness, &workdir).await }),
             ))
             .await
             .unwrap(),
@@ -1674,8 +1949,7 @@ async fn plan_evidence_export_and_replay_work_after_a_planned_run() {
     // planner 返回一份单节点计划（work，无验收）；executor 返回一段文本
     let plan_json = serde_json::json!({
         "objective": "打个招呼",
-        "nodes": [{ "id": "T1", "title": "直接回答", "kind": "work", "depends_on": [],
-            "acceptance": { "kind": "command", "command": "echo ok", "expect_exit": 0 } }]
+        "nodes": [{ "id": "T1", "title": "直接回答", "depends_on": [] }]
     })
     .to_string();
     let planner_url = start_mock_sse(sse_text(&plan_json)).await;
@@ -1748,7 +2022,7 @@ async fn plan_evidence_export_and_replay_work_after_a_planned_run() {
             .oneshot(post_json(
                 &harness,
                 "/api/sessions",
-                json!({ "title": "m3", "cwd": workdir.to_string_lossy() }),
+                json!({ "title": "m3", "workspace_id": bind_workspace_for_test(&harness, &workdir).await }),
             ))
             .await
             .unwrap(),
@@ -1784,12 +2058,9 @@ async fn plan_evidence_export_and_replay_work_after_a_planned_run() {
         .collect();
     assert!(kinds.contains(&"task.created"), "{kinds:?}");
     assert!(kinds.contains(&"instruction.issued"), "{kinds:?}");
-    assert!(kinds.contains(&"goal.outcome"), "{kinds:?}");
-    let goal = messages
-        .iter()
-        .find(|m| m["kind"] == "goal.outcome")
-        .unwrap();
-    assert_eq!(goal["payload"]["outcome"], "met");
+    assert!(kinds.contains(&"summary"), "{kinds:?}");
+    assert!(!kinds.contains(&"evaluation.result"), "净切后不得有评估事件");
+    assert!(!kinds.contains(&"goal.outcome"), "净切后不得有 goal 评估事件");
 
     // /plan：节点 done
     let plan = harness
@@ -1803,35 +2074,14 @@ async fn plan_evidence_export_and_replay_work_after_a_planned_run() {
     assert_eq!(plan["plan"]["objective"], "打个招呼");
     assert_eq!(plan["plan"]["nodes"][0]["node_key"], "T1");
     assert_eq!(plan["plan"]["nodes"][0]["status"], "done");
-    assert!(plan["plan"]["nodes"][0]["verdict_json"].as_str().is_some());
-    assert_eq!(plan["plan"]["loop_count"], 0);
-    assert!(plan["revisions"].as_array().unwrap().is_empty());
-    // 追加一条修订记录后，计划接口返回 revisions（供计划页/导出展示）
-    harness
-        .state
-        .store
-        .add_plan_revision(wc_store::NewPlanRevision {
-            plan_id: plan["plan"]["id"].as_str().unwrap().to_string(),
-            revision: 1,
-            loop_count: 1,
-            reason: "测试修订".into(),
-            gaps: vec!["节点缺口".into()],
-            changes_json: Some(r#"{"added":["T2"],"dropped":[],"modified":[]}"#.into()),
-        })
-        .await
-        .unwrap();
-    let plan_after = harness
-        .app
-        .clone()
-        .oneshot(get(&format!("/api/sessions/{session_id}/plan")))
-        .await
-        .unwrap();
-    let plan_after = body_json(plan_after).await;
-    assert_eq!(plan_after["revisions"][0]["reason"], "测试修订");
-    assert_eq!(plan_after["revisions"][0]["gaps"][0], "节点缺口");
-    // 压缩记录（三个管理器各一条判定）
+    assert!(plan.get("revisions").is_none(), "净切后计划接口不再返回 revisions");
+    // 压缩记录（只有执行管理器判定）
     assert!(
-        plan["compactions"].as_array().unwrap().len() >= 3,
+        plan["compactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["manager"] == "execution"),
         "{}",
         plan["compactions"]
     );
@@ -1855,6 +2105,7 @@ async fn plan_evidence_export_and_replay_work_after_a_planned_run() {
         .write_evidence(
             &harness.state.paths.evidence_dir,
             wc_store::NewEvidence {
+                node_key: None,
                 session_id: session_id.clone(),
                 run_id: Some(run_id.clone()),
                 tool_call_id: None,
@@ -1954,7 +2205,8 @@ async fn plan_endpoint_is_empty_before_any_plan_and_404_for_unknown_session() {
     assert_eq!(plan.status(), StatusCode::OK);
     let plan = body_json(plan).await;
     assert!(plan["plan"].is_null());
-    assert_eq!(plan["evaluations"].as_array().unwrap().len(), 0);
+    assert_eq!(plan["compactions"].as_array().unwrap().len(), 0);
+    assert!(plan.get("evaluations").is_none(), "净切后不再返回 evaluations");
 
     let missing = harness
         .app
@@ -4052,6 +4304,19 @@ async fn tools_policy_fs_list_cli_probe_and_session_cwd() {
         .to_string();
     let workdir = harness.state.paths.home.join("proj-cwd");
     std::fs::create_dir_all(&workdir).unwrap();
+    // 未绑定目录先试 PATCH → 400（会话目录只能选择已绑定工作空间）
+    let unbound = harness
+        .app
+        .clone()
+        .oneshot(patch_json(
+            &harness,
+            &format!("/api/sessions/{session_id}"),
+            json!({ "cwd": workdir.to_string_lossy() }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unbound.status(), StatusCode::BAD_REQUEST, "未绑定目录不能作为会话工作空间");
+    let _workspace_id = bind_workspace_for_test(&harness, &workdir).await;
     let patched = harness
         .app
         .clone()
@@ -4070,7 +4335,7 @@ async fn tools_policy_fs_list_cli_probe_and_session_cwd() {
     );
     assert_eq!(
         body_json(patched).await["session"]["cwd"].as_str().unwrap(),
-        workdir.to_string_lossy()
+        wc_server::workspaces::normalize_dir_text(&workdir.to_string_lossy())
     );
     let bad_cwd = harness
         .app
@@ -4119,7 +4384,7 @@ async fn tools_policy_fs_list_cli_probe_and_session_cwd() {
         .unwrap();
     assert_eq!(
         body_json(auto).await["session"]["cwd"].as_str().unwrap(),
-        workdir.to_string_lossy()
+        wc_server::workspaces::normalize_dir_text(&workdir.to_string_lossy())
     );
 
     // 5) health 暴露路径（数据库/主目录等）
@@ -4353,7 +4618,7 @@ async fn multi_model_activation_task_board_and_logs_work() {
     assert_eq!(deactivated["active_names"], json!(["model-a"]));
     assert_eq!(deactivated["active"], "model-a");
 
-    // 2) 任务白板：添加 → 下发 → 进行中 → 提交验收 → 验收通过；情报共享；多智能体/工具可见
+    // 2) 任务白板：添加 → 下发 → 进行中 → 执行完成；情报共享；多智能体/工具可见
     let session = harness
         .app
         .clone()
@@ -4386,26 +4651,13 @@ async fn multi_model_activation_task_board_and_logs_work() {
     let task = body_json(created_task).await["task"].clone();
     let task_id = task["id"].as_str().unwrap().to_string();
     assert_eq!(task["status"], "pending");
-    // pending 直接验收 → 400
-    let bad_done = harness
-        .app
-        .clone()
-        .oneshot(patch_json(
-            &harness,
-            &format!("/api/tasks/{task_id}"),
-            json!({ "status": "done" }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(bad_done.status(), StatusCode::BAD_REQUEST);
     for (status, extra) in [
         ("dispatched", json!({})),
         ("in_progress", json!({})),
         (
-            "review",
-            json!({ "result_summary": "登录接口已实现，测试通过" }),
+            "done",
+            json!({ "result_summary": "登录接口已实现，测试通过", "review_note": "执行完成" }),
         ),
-        ("done", json!({ "review_note": "人工验收通过" })),
     ] {
         let mut body = extra;
         body["status"] = json!(status);
@@ -4538,9 +4790,15 @@ async fn start_capture_mock_sse(
 }
 
 #[tokio::test]
-async fn cli_tool_path_and_usage_are_injected_into_executor_and_planner_context() {
+async fn cli_tool_path_and_usage_are_loaded_on_demand() {
     let harness = harness();
-    let (base_url, captured) = start_capture_mock_sse(sse_text("全部完成")).await;
+    // planner 失败现在会终止 run；mock 统一返回一份合法单节点计划，使 planner 与 executor 均被真实调用。
+    let plan_json = json!({
+        "objective": "测试 CLI 上下文",
+        "nodes": [{ "id": "T1", "title": "执行节点", "depends_on": [] }]
+    })
+    .to_string();
+    let (base_url, captured) = start_capture_mock_sse(sse_text(&plan_json)).await;
     // 模型 profile
     let created = harness
         .app
@@ -4653,33 +4911,45 @@ async fn cli_tool_path_and_usage_are_injected_into_executor_and_planner_context(
 
     let requests = captured.lock().unwrap().clone();
     assert!(!requests.is_empty(), "应收到模型请求");
-    // 执行器 system prompt 注入了 CLI-tool 路径 / 参数模板 / schema / 说明
-    let executor_system = requests
+    // CLI-tool 路径 / 参数模板改为按需取回，不再常驻 system prompt 与规划器上下文
+    let executor_request = requests
         .iter()
-        .filter_map(|request| request["messages"].as_array())
-        .filter_map(|messages| messages.first())
-        .filter_map(|message| message["content"].as_str())
-        .find(|content| content.contains("编码执行代理（executor）"))
+        .find(|request| {
+            request["messages"]
+                .as_array()
+                .and_then(|messages| messages.first())
+                .and_then(|message| message["content"].as_str())
+                .is_some_and(|content| content.contains("编码执行代理（executor）"))
+        })
         .expect("应有一次 executor 请求");
-    assert!(executor_system.contains("say-hi"), "{executor_system}");
-    assert!(executor_system.contains("node"), "{executor_system}");
+    let executor_system = executor_request["messages"][0]["content"].as_str().unwrap();
     assert!(
-        executor_system.contains("console.log('{{msg}}')"),
+        !executor_system.contains("console.log('{{msg}}')"),
+        "CLI 用法不再常驻 system prompt：{executor_system}"
+    );
+    assert!(
+        !executor_system.contains("已注册工具的使用说明"),
         "{executor_system}"
     );
+    assert!(executor_system.contains("tool_list"), "{executor_system}");
+    assert!(executor_system.contains("tool_call"), "{executor_system}");
+    let tool_names: Vec<&str> = executor_request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"tool_list"));
+    assert!(tool_names.contains(&"tool_call"));
     assert!(
-        !executor_system.contains("用 node 打招呼"),
-        "工具描述只在工具定义里出现，不在 system prompt 重复：{executor_system}"
+        !tool_names.contains(&"say-hi"),
+        "CLI-tool 的 schema 应延迟加载"
     );
     assert!(
-        !executor_system.contains("参数 JSON Schema"),
-        "参数 schema 不再在 manifest 重复：{executor_system}"
+        !tool_names.contains(&"http_fetch"),
+        "安全工具的 schema 应延迟加载"
     );
-    assert!(
-        executor_system.contains("已注册工具的使用说明"),
-        "{executor_system}"
-    );
-    // 规划器同样拿到 CLI-tool 使用说明（用户消息里的工具上下文）
+    // 规划器只拿到常驻工具名 + 按需取回提示
     let planner_user = requests
         .iter()
         .filter_map(|request| request["messages"].as_array())
@@ -4687,11 +4957,11 @@ async fn cli_tool_path_and_usage_are_injected_into_executor_and_planner_context(
         .filter_map(|message| message["content"].as_str())
         .find(|content| content.contains("可用工具及使用说明"))
         .expect("应有一次 planner 请求带工具上下文");
-    assert!(planner_user.contains("say-hi"), "{planner_user}");
     assert!(
-        planner_user.contains("console.log('{{msg}}')"),
+        !planner_user.contains("console.log('{{msg}}')"),
         "{planner_user}"
     );
+    assert!(planner_user.contains("tool_list"), "{planner_user}");
 }
 
 fn sse_tool_call(id: &str, name: &str, arguments: &str) -> String {
@@ -4759,11 +5029,8 @@ async fn board_auto_findings_memory_extraction_and_all_role_usage() {
                     .unwrap_or("");
                 let body = if system.contains("任务规划器") {
                     sse_text(
-                        r#"{"objective":"写 note.md 文档","analysis":"需要写入并验收","nodes":[
-                            {"id":"T1","title":"写入 note.md","kind":"work","depends_on":[],
-                             "acceptance":{"kind":"manual","criteria":"确认 note.md 文档已写入且内容不少于100字节"}},
-                            {"id":"C1","title":"检查 note.md 产物","kind":"check","depends_on":["T1"],
-                             "acceptance":{"kind":"artifact","path":"note.md","min_bytes":5}}
+                        r#"{"objective":"写 note.md 文档","analysis":"需要写入并汇报","nodes":[
+                            {"id":"T1","title":"写入 note.md","depends_on":[]}
                         ]}"#,
                     )
                 } else if system.contains("验收判定器") {
@@ -4771,7 +5038,7 @@ async fn board_auto_findings_memory_extraction_and_all_role_usage() {
                     sse_text(&format!(
                         r#"{{"passed":true,"evidence_refs":["{evidence_id}"],"reason":"note.md 已写出"}}"#
                     ))
-                } else if system.contains("记忆抽取器") {
+                } else if system.contains("经验抽取器") {
                     sse_text(
                         r#"{"long_term":[{"op":"add","text":"项目使用 SQLite 存任务白板","kind":"convention"}],
                             "session":{"goal":"写 note.md 文档","outcome":"已完成"},
@@ -4848,7 +5115,7 @@ async fn board_auto_findings_memory_extraction_and_all_role_usage() {
         .oneshot(post_json(
             &harness,
             "/api/sessions",
-            json!({ "title": "自动情报", "cwd": workdir.to_string_lossy() }),
+            json!({ "title": "自动情报", "workspace_id": bind_workspace_for_test(&harness, &workdir).await }),
         ))
         .await
         .unwrap();
@@ -4904,7 +5171,7 @@ async fn board_auto_findings_memory_extraction_and_all_role_usage() {
         harness
             .app
             .clone()
-            .oneshot(get("/api/channel/search?q=验收"))
+            .oneshot(get("/api/channel/search?q=note.md"))
             .await
             .unwrap(),
     )
@@ -4951,7 +5218,7 @@ async fn board_auto_findings_memory_extraction_and_all_role_usage() {
         .iter()
         .filter_map(|row| row["role"].as_str())
         .collect();
-    for role in ["planner", "executor", "judge", "memory"] {
+    for role in ["planner", "executor", "memory"] {
         assert!(roles.contains(&role), "用量缺少角色 {role}: {roles:?}");
     }
 }
@@ -4969,11 +5236,8 @@ async fn board_failed_acceptance_records_problem_and_execution_error() {
                 .unwrap_or("");
             let body = if system.contains("任务规划器") {
                 sse_text(
-                    r#"{"objective":"缺失产物验收","analysis":"检查缺失文件","nodes":[
-                        {"id":"T1","title":"执行步骤","kind":"work","depends_on":[],
-                         "acceptance":{"kind":"command","command":"echo ok","expect_exit":0}},
-                        {"id":"C1","title":"检查缺失产物","kind":"check","depends_on":["T1"],
-                         "acceptance":{"kind":"artifact","path":"missing.txt","min_bytes":1}}
+                    r#"{"objective":"缺失产物复核","analysis":"检查缺失文件","nodes":[
+                        {"id":"T1","title":"执行步骤","depends_on":[]}
                     ]}"#,
                 )
             } else {
@@ -5098,12 +5362,8 @@ async fn subagents_auto_plan_dispatch_and_manual_spawn_work() {
                 .unwrap_or("");
             let reply = if system.contains("任务规划器") {
                 r#"{"objective":"并行执行两个任务","analysis":"相互独立可并行","nodes":[
-                    {"id":"T1","title":"并行任务一","kind":"work","depends_on":[],
-                     "acceptance":{"kind":"command","command":"echo ok","expect_exit":0}},
-                    {"id":"T2","title":"并行任务二","kind":"work","depends_on":[],
-                     "acceptance":{"kind":"command","command":"echo ok","expect_exit":0}},
-                    {"id":"C1","title":"汇总验收","kind":"check","depends_on":["T1","T2"],
-                     "acceptance":{"kind":"command","command":"echo ok","expect_exit":0}}
+                    {"id":"T1","title":"并行任务一","depends_on":[]},
+                    {"id":"T2","title":"并行任务二","depends_on":[]}
                 ]}"#
             } else if system.contains("[子代理模式]") {
                 if user.contains("T1") || user.contains("并行任务一") {
@@ -5206,10 +5466,10 @@ async fn subagents_auto_plan_dispatch_and_manual_spawn_work() {
     )
     .await;
     let tasks = board["tasks"].as_array().unwrap();
-    assert_eq!(tasks.len(), 3, "计划 3 个节点都应落到白板: {tasks:?}");
+    assert_eq!(tasks.len(), 2, "计划 2 个节点都应落到白板: {tasks:?}");
     assert!(
         tasks.iter().all(|task| task["status"] == "done"),
-        "三个节点最终都应验收通过: {tasks:?}"
+        "两个节点最终都应执行完成: {tasks:?}"
     );
     let subagents = board["subagents"].as_array().unwrap();
     assert_eq!(
@@ -5403,6 +5663,15 @@ async fn subagents_auto_plan_dispatch_and_manual_spawn_work() {
 #[tokio::test]
 async fn notify_channels_crud_and_test_delivery() {
     let harness = harness();
+    let _ = harness
+        .app
+        .clone()
+        .oneshot(put_json(
+            &harness,
+            "/api/settings",
+            json!({ "patch": { "notify.allow_private_urls": true } }),
+        ))
+        .await;
     // 本地最小 HTTP 服务：收一次请求并返回飞书/钉钉风格的 {"code":0}
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -5873,6 +6142,7 @@ async fn custom_tools_crud_scripts_and_project_trust_gate() {
 #[tokio::test]
 async fn llm_records_capture_filter_detail_and_clear() {
     let harness = harness();
+    disable_planning(&harness).await;
     let base_url = start_mock_provider(concat!(
         "data: {\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n",
         "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
@@ -5936,7 +6206,7 @@ async fn llm_records_capture_filter_detail_and_clear() {
         .oneshot(post_json(
             &harness,
             "/api/sessions",
-            json!({ "title": "llm-record", "cwd": workdir.to_string_lossy() }),
+            json!({ "title": "llm-record", "workspace_id": bind_workspace_for_test(&harness, &workdir).await }),
         ))
         .await
         .unwrap();
@@ -6213,6 +6483,15 @@ async fn custom_script_tool_passes_args_via_env() {
 #[tokio::test]
 async fn notify_dispatch_filters_events_and_records_delivery() {
     let harness = harness();
+    let _ = harness
+        .app
+        .clone()
+        .oneshot(put_json(
+            &harness,
+            "/api/settings",
+            json!({ "patch": { "notify.allow_private_urls": true } }),
+        ))
+        .await;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -6305,7 +6584,7 @@ async fn finding_verification_poe_history_retest_and_session_scope() {
         .oneshot(post_json(
             &harness,
             "/api/sessions",
-            json!({ "title": "finding-test", "cwd": workdir.to_string_lossy() }),
+            json!({ "title": "finding-test", "workspace_id": bind_workspace_for_test(&harness, &workdir).await }),
         ))
         .await
         .unwrap();
@@ -6358,7 +6637,45 @@ async fn finding_verification_poe_history_retest_and_session_scope() {
         .await
         .unwrap();
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
-    // 标记验证 + POE + 证据
+    // 标记验证 + POE + 合法证据（P1-1：evidence_ids 必须存在于本会话）
+    let evidence_dir = harness.state.paths.evidence_dir.clone();
+    std::fs::create_dir_all(&evidence_dir).unwrap();
+    let ev1 = harness
+        .state
+        .store
+        .write_evidence(
+            &evidence_dir,
+            wc_store::NewEvidence {
+                node_key: None,
+                session_id: session_id.clone(),
+                run_id: None,
+                tool_call_id: None,
+                kind: "tool_output".into(),
+                bytes: b"repro 1".to_vec(),
+                mime: Some("text/plain".into()),
+                meta_json: None,
+            },
+        )
+        .await
+        .unwrap();
+    let ev2 = harness
+        .state
+        .store
+        .write_evidence(
+            &evidence_dir,
+            wc_store::NewEvidence {
+                node_key: None,
+                session_id: session_id.clone(),
+                run_id: None,
+                tool_call_id: None,
+                kind: "tool_output".into(),
+                bytes: b"repro 2".to_vec(),
+                mime: Some("text/plain".into()),
+                meta_json: None,
+            },
+        )
+        .await
+        .unwrap();
     let verified = harness
         .app
         .clone()
@@ -6369,7 +6686,7 @@ async fn finding_verification_poe_history_retest_and_session_scope() {
                 "status": "verified",
                 "poe_level": "exploit",
                 "note": "已在测试环境复现 3 次",
-                "evidence_ids": ["ev_1", " ev_2 ", "ev_1"]
+                "evidence_ids": [ev1.id, format!(" {} ", ev2.id), ev1.id]
             }),
         ))
         .await
@@ -6384,7 +6701,7 @@ async fn finding_verification_poe_history_retest_and_session_scope() {
     assert_eq!(verified["finding"]["verification_status"], "verified");
     assert_eq!(verified["finding"]["poe_level"], "exploit");
     assert_eq!(verified["finding"]["verified_by"], "human");
-    assert_eq!(verified["finding"]["evidence_ids"], json!(["ev_1", "ev_2"]));
+    assert_eq!(verified["finding"]["evidence_ids"], json!([ev1.id.clone(), ev2.id.clone()]));
     assert_eq!(verified["verification"]["action"], "verify");
 
     // false_positive 必须写原因
@@ -6548,6 +6865,7 @@ async fn finding_verification_poe_history_retest_and_session_scope() {
             decision: "allow_once".into(),
             decided_by: "turbo".into(),
             reason: None,
+            details_json: None,
         })
         .await
         .unwrap();
@@ -7072,8 +7390,8 @@ async fn health_reports_config_issues_for_empty_harness() {
     assert!(
         issues
             .iter()
-            .any(|issue| issue["key"] == "roles.judge" && issue["level"] == "warning"),
-        "空配置应提示未绑定 judge: {health}"
+            .any(|issue| issue["key"] == "roles.approver" && issue["level"] == "warning"),
+        "空配置应提示未绑定 approver: {health}"
     );
 }
 
@@ -7169,11 +7487,15 @@ async fn security_0_3_tool_env_end_to_end() {
         sid.to_string(),
         Default::default(),
         "[]".to_string(),
+        Arc::new(std::sync::RwLock::new(wc_tools::TargetScope::empty())),
         h.state.rate_limiter.clone(),
     );
 
     let scope = env
-        .invoke("scope_add", json!({"entries": ["example.com"], "reason": "授权书 #1"}))
+        .invoke(
+            "scope_add",
+            json!({"entries": ["example.com"], "reason": "授权书 #1"}),
+        )
         .await
         .unwrap();
     assert_eq!(scope["added"][0], "example.com");
@@ -7191,17 +7513,25 @@ async fn security_0_3_tool_env_end_to_end() {
     assert_eq!(upsert["results"][0]["value"], "example.com");
     let asset_id = upsert["results"][0]["id"].as_str().unwrap().to_string();
     let queried = env
-        .invoke("asset_query", json!({"q": "type:domain", "include_facts": true}))
+        .invoke(
+            "asset_query",
+            json!({"q": "type:domain", "include_facts": true}),
+        )
         .await
         .unwrap();
     assert_eq!(queried["count"], 1);
     assert_eq!(queried["assets"][0]["facts"][0]["value"], "nginx");
 
-    let finding = env
+    // P1-1：显式 evidence_ids 必须存在于本会话，否则直接报错不落库
+    let invalid = env
         .invoke(
             "finding_record",
             json!({"content": "测试发现", "poe": "poc", "evidence_ids": ["ev_missing"]}),
         )
+        .await;
+    assert!(invalid.is_err(), "不存在的证据 id 应被拒绝: {invalid:?}");
+    let finding = env
+        .invoke("finding_record", json!({"content": "测试发现", "poe": "poc"}))
         .await
         .unwrap();
     let finding_id = finding["id"].as_str().unwrap().to_string();
@@ -7212,6 +7542,7 @@ async fn security_0_3_tool_env_end_to_end() {
         .write_evidence(
             &h.state.paths.evidence_dir,
             wc_store::NewEvidence {
+                node_key: None,
                 session_id: sid.to_string(),
                 run_id: None,
                 tool_call_id: None,
@@ -7237,9 +7568,15 @@ async fn security_0_3_tool_env_end_to_end() {
             .iter()
             .any(|item| item == &json!(ev.id))
     );
-    let got = env.invoke("evidence_get", json!({"id": ev.id})).await.unwrap();
+    let got = env
+        .invoke("evidence_get", json!({"id": ev.id}))
+        .await
+        .unwrap();
     assert_eq!(got["content"], "hello evidence");
-    let search = env.invoke("evidence_search", json!({"q": "tool_output"})).await.unwrap();
+    let search = env
+        .invoke("evidence_search", json!({"q": "tool_output"}))
+        .await
+        .unwrap();
     assert_eq!(search["count"], 1);
 
     let traffic = env
@@ -7260,7 +7597,10 @@ async fn security_0_3_tool_env_end_to_end() {
         .unwrap();
     assert_eq!(traffic_search["count"], 1);
 
-    let report = env.invoke("report_render", json!({"title": "E2E"})).await.unwrap();
+    let report = env
+        .invoke("report_render", json!({"title": "E2E"}))
+        .await
+        .unwrap();
     assert!(report["markdown"].as_str().unwrap().contains(&finding_id));
     assert!(report["markdown"].as_str().unwrap().contains("example.com"));
 
@@ -7284,8 +7624,18 @@ async fn security_0_3_tool_env_end_to_end() {
         )
         .await
         .unwrap();
-    assert_eq!(retest["review"]["verification_status"], "verified");
+    // P0-9：复测结果写 fix_status，不篡改漏洞真实性核验状态
+    assert_eq!(retest["review"]["verification_status"], "unverified");
+    assert_eq!(retest["fix_status"], "fixed");
     assert_eq!(retest["review"]["retest_count"], 1);
+    let stored_finding = h
+        .state
+        .store
+        .get_board_finding(&finding_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_finding.fix_status.as_deref(), Some("fixed"));
 
     let overview = env.invoke("task_overview", json!({})).await.unwrap();
     assert_eq!(overview["assets"]["total"], 1);
@@ -7311,6 +7661,7 @@ async fn plan_context_filters_assets_by_scope_and_reports_uncovered() {
         sid.to_string(),
         Default::default(),
         r#"["example.com"]"#.to_string(),
+        Arc::new(std::sync::RwLock::new(wc_tools::TargetScope::empty())),
         h.state.rate_limiter.clone(),
     );
     env.invoke(
@@ -7374,4 +7725,1532 @@ async fn plan_context_filters_assets_by_scope_and_reports_uncovered() {
         .find(|item| item["id"] == target_id.as_str())
         .unwrap();
     assert_eq!(covered["facts"][0]["value"], "nginx/1.24");
+}
+
+#[tokio::test]
+async fn exploration_view_reports_facts_lineage_anchors_and_coverage() {
+    use wc_tools::ToolEnv;
+
+    let h = harness();
+    let sid = "s_exploration";
+    h.state
+        .store
+        .create_session(sid, Some("探索图"), None)
+        .await
+        .unwrap();
+    let env = wc_server::tool_env::ServerToolEnv::new(
+        h.state.clone(),
+        sid.to_string(),
+        Default::default(),
+        r#"["example.com"]"#.to_string(),
+        Arc::new(std::sync::RwLock::new(wc_tools::TargetScope::empty())),
+        h.state.rate_limiter.clone(),
+    );
+    let upsert = env
+        .invoke(
+            "asset_upsert",
+            json!({"assets": [
+                {"kind": "domain", "value": "example.com"},
+                {"kind": "endpoint", "value": "https://example.com/api/order"}
+            ]}),
+        )
+        .await
+        .unwrap();
+    let endpoint_id = upsert["results"][1]["id"].as_str().unwrap().to_string();
+
+    // 非法资产 / 非法种类被拒绝
+    assert!(
+        env.invoke(
+            "fact_record",
+            json!({"content": "x", "asset_ids": ["asset_ghost"]})
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        env.invoke("fact_record", json!({"content": "x", "kind": "bogus"}))
+            .await
+            .is_err()
+    );
+
+    let fact = env
+        .invoke(
+            "fact_record",
+            json!({
+                "content": "低权用户可读取 /api/order/1001 他人订单",
+                "kind": "fact",
+                "asset_ids": [endpoint_id],
+                "evidence_ids": ["ev_1"],
+                "node_key": "T1"
+            }),
+        )
+        .await
+        .unwrap();
+    let fact_id = fact["id"].as_str().unwrap().to_string();
+    let negative = env
+        .invoke(
+            "fact_record",
+            json!({
+                "content": "SSRF 已否定：内网地址被过滤",
+                "kind": "negative",
+                "asset_ids": [endpoint_id],
+                "node_key": "T1"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(negative["kind"], "negative");
+
+    // graph_overview：事实统计 + 覆盖摘要（被测节点）
+    let overview = env.invoke("graph_overview", json!({})).await.unwrap();
+    assert_eq!(overview["facts"]["total"], 2);
+    assert_eq!(overview["facts"]["confirmed"], 1);
+    assert_eq!(overview["facts"]["negative"], 1);
+    let endpoint_summary = overview["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == endpoint_id.as_str())
+        .unwrap();
+    assert_eq!(endpoint_summary["covered"], true);
+    assert_eq!(endpoint_summary["tested_by"][0], "T1");
+    assert_eq!(endpoint_summary["facts_count"], 2);
+    assert_eq!(endpoint_summary["negative_count"], 1);
+    assert_eq!(overview["uncovered_assets"].as_array().unwrap().len(), 1);
+
+    // node_detail：事实详情 + 血缘边 + 锚点
+    let detail = env
+        .invoke("node_detail", json!({"fact_id": fact_id}))
+        .await
+        .unwrap();
+    assert_eq!(detail["fact"]["id"], fact_id);
+    assert_eq!(detail["anchors"][0]["asset_id"], endpoint_id);
+    assert!(
+        detail["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| edge["src_type"] == "node"
+                && edge["src_id"] == "T1"
+                && edge["rel"] == "yields"
+                && edge["dst_id"] == fact_id),
+        "{detail}"
+    );
+    assert!(env.invoke("node_detail", json!({})).await.is_err());
+
+    // untested_assets：只有 domain 未覆盖
+    let untested = env.invoke("untested_assets", json!({})).await.unwrap();
+    assert_eq!(untested["count"], 1);
+    assert_eq!(untested["assets"][0]["value"], "example.com");
+
+    // 发现写入探索图（kind=finding + 锚点 + proves 边），覆盖报告带 tested_by
+    let finding = env
+        .invoke(
+            "finding_record",
+            json!({
+                "content": "订单接口存在越权读取",
+                "kind": "finding",
+                "asset_ids": [endpoint_id],
+                "node_key": "T1"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(finding["fact_id"].as_str().is_some());
+    let coverage = env.invoke("coverage_report", json!({})).await.unwrap();
+    assert_eq!(coverage["assets_total"], 2);
+    assert_eq!(coverage["covered"], 1);
+    let covered = coverage["covered_assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == endpoint_id.as_str())
+        .unwrap();
+    assert_eq!(covered["tested_by"][0], "T1");
+    assert_eq!(covered["findings_count"], 1);
+    assert_eq!(covered["negative_count"], 1);
+
+    // HTTP 接口返回同一份探索视图（Web 计划页用）
+    let response = h
+        .app
+        .clone()
+        .oneshot(get(&format!("/api/sessions/{sid}/exploration")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let view = body_json(response).await;
+    assert_eq!(view["facts"].as_array().unwrap().len(), 3);
+    assert!(
+        view["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| edge["rel"] == "proves" && edge["src_id"] == "T1"),
+        "{view}"
+    );
+    assert_eq!(view["coverage"]["covered"], 1);
+    assert_eq!(view["coverage"]["uncovered"], 1);
+    let covered_view = view["coverage"]["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == endpoint_id.as_str())
+        .unwrap();
+    assert_eq!(covered_view["covered"], true);
+    assert_eq!(covered_view["tested_by"][0], "T1");
+    assert_eq!(view["findings"][0]["content"], "订单接口存在越权读取");
+    assert_eq!(view["findings"][0]["kind"], "finding");
+}
+
+#[tokio::test]
+async fn board_finding_assets_sync_to_exploration_and_board_view() {
+    let harness = harness();
+    let created = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/sessions",
+            json!({ "title": "board-facts" }),
+        ))
+        .await
+        .unwrap();
+    let session_id = body_json(created).await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let asset = harness
+        .state
+        .store
+        .upsert_asset(wc_store::NewAsset {
+            created_session_id: Some(session_id.clone()),
+            kind: "endpoint".into(),
+            value: "https://example.com/admin".into(),
+            label: Some("管理后台".into()),
+            attributes_json: None,
+            source_tool: None,
+            evidence_id: None,
+        })
+        .await
+        .unwrap();
+    // 未知资产 id 被校验拒绝
+    let bad = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/findings"),
+            json!({ "content": "x", "asset_ids": ["asset_ghost"] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    // 带锚定资产新增情报：写入白板 + 探索图（finding 事实 + 锚点）
+    let created = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/findings"),
+            json!({
+                "kind": "risk",
+                "content": "管理后台暴露",
+                "asset_ids": [asset.id]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        created.status(),
+        StatusCode::CREATED,
+        "{}",
+        body_text(created).await
+    );
+    let payload = body_json(created).await;
+    assert!(payload["fact_id"].as_str().is_some());
+
+    // /board 给数据共享看板返回 facts / assets / coverage
+    let board = harness
+        .app
+        .clone()
+        .oneshot(get(&format!("/api/sessions/{session_id}/board")))
+        .await
+        .unwrap();
+    assert_eq!(board.status(), StatusCode::OK);
+    let board = body_json(board).await;
+    assert_eq!(board["facts"][0]["kind"], "finding");
+    assert_eq!(board["facts"][0]["asset_ids"][0], asset.id);
+    assert_eq!(board["coverage"]["assets_total"], 1);
+    assert_eq!(board["coverage"]["covered"], 1);
+    assert!(
+        board["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == asset.id.as_str())
+    );
+
+    // 探索视图里能看到 finding 锚点与覆盖计数
+    let view = harness
+        .app
+        .clone()
+        .oneshot(get(&format!("/api/sessions/{session_id}/exploration")))
+        .await
+        .unwrap();
+    let view = body_json(view).await;
+    assert!(
+        view["anchors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|anchor| anchor["node_type"] == "finding"
+                && anchor["asset_id"] == asset.id.as_str()),
+        "{view}"
+    );
+    assert_eq!(view["coverage"]["assets"][0]["findings_count"], 1);
+}
+
+#[tokio::test]
+async fn export_archive_includes_exploration_json() {
+    let harness = harness();
+    harness
+        .state
+        .store
+        .create_session("s_exp_graph", Some("探索导出"), None)
+        .await
+        .unwrap();
+    let asset = harness
+        .state
+        .store
+        .upsert_asset(wc_store::NewAsset {
+            created_session_id: Some("s_exp_graph".into()),
+            kind: "endpoint".into(),
+            value: "https://example.com/admin".into(),
+            label: Some("管理后台".into()),
+            attributes_json: None,
+            source_tool: None,
+            evidence_id: None,
+        })
+        .await
+        .unwrap();
+    let created = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/sessions/s_exp_graph/findings",
+            json!({ "kind": "risk", "content": "管理后台暴露", "asset_ids": [asset.id] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let exported = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/sessions/s_exp_graph/export",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(exported.status(), StatusCode::OK);
+    let bytes = exported.into_body().collect().await.unwrap().to_bytes();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).unwrap();
+    let mut read_entry = |name: &str| -> String {
+        let mut file = archive
+            .by_name(name)
+            .unwrap_or_else(|error| panic!("缺少 {name}: {error}"));
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+        text
+    };
+    let manifest: Value = serde_json::from_str(&read_entry("manifest.json")).unwrap();
+    assert_eq!(manifest["counts"]["exploration_facts"], 1, "{manifest}");
+    assert_eq!(manifest["counts"]["assets"], 1, "{manifest}");
+    assert!(
+        manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file == "exploration.json"),
+        "{manifest}"
+    );
+    let exploration: Value = serde_json::from_str(&read_entry("exploration.json")).unwrap();
+    assert_eq!(exploration["facts"][0]["kind"], "finding");
+    assert_eq!(exploration["facts"][0]["content"], "管理后台暴露");
+    assert_eq!(exploration["coverage"]["covered"], 1);
+    assert!(
+        exploration["anchors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|anchor| anchor["node_type"] == "finding")
+    );
+}
+
+#[tokio::test]
+async fn global_asset_library_asset_groups_and_session_authorization() {
+    let harness = harness();
+
+    // 0) 独立创建会话（先不绑定任何资产组）
+    let created = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/sessions",
+            json!({ "title": "asset-groups" }),
+        ))
+        .await
+        .unwrap();
+    let session_id = body_json(created).await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1) 全局资产库登记：非法类型 400；正常 201（无会话归属）
+    let bad = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/assets",
+            json!({ "kind": "bogus", "value": "x" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    let created_asset = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/assets",
+            json!({ "kind": "endpoint", "value": "https://example.com/admin", "label": "管理后台" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        created_asset.status(),
+        StatusCode::CREATED,
+        "{}",
+        body_text(created_asset).await
+    );
+    let created_asset = body_json(created_asset).await;
+    let asset_id = created_asset["asset"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created_asset["asset"]["label"], "管理后台");
+    assert_eq!(created_asset["asset"]["source_tool"], "user");
+    assert!(created_asset["asset"]["created_session_id"].is_null());
+    // 第二个资产（不进组，用来验证授权隔离）
+    let other = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(post_json(
+                &harness,
+                "/api/assets",
+                json!({ "kind": "ip", "value": "10.9.9.9" }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let other_id = other["asset"]["id"].as_str().unwrap().to_string();
+
+    // 2) 改名称（空 body 拒绝）
+    let empty_patch = harness
+        .app
+        .clone()
+        .oneshot(patch_json(
+            &harness,
+            &format!("/api/assets/{asset_id}"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(empty_patch.status(), StatusCode::BAD_REQUEST);
+    let patched = harness
+        .app
+        .clone()
+        .oneshot(patch_json(
+            &harness,
+            &format!("/api/assets/{asset_id}"),
+            json!({ "label": "后台入口" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(patched.status(), StatusCode::OK);
+    assert_eq!(body_json(patched).await["asset"]["label"], "后台入口");
+
+    // 3) 追加事实
+    let fact = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/assets/{asset_id}/facts"),
+            json!({ "fact_type": "fingerprint", "value": "nginx/1.24" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(fact.status(), StatusCode::CREATED);
+    let fact_id = body_json(fact).await["fact"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 4) 资产库独立列表（无需会话）：带事实、组归属为空
+    let library = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get("/api/assets?kind=endpoint&q=admin"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(library["count"], 1, "{library}");
+    assert_eq!(library["assets"][0]["id"], asset_id);
+    assert_eq!(library["assets"][0]["label"], "后台入口");
+    assert_eq!(library["assets"][0]["asset_facts"][0]["value"], "nginx/1.24");
+    assert!(library["assets"][0]["groups"].as_array().unwrap().is_empty());
+
+    // 5) 未绑定资产组：授权资产为空，探索图无资产，引用库内资产被拒
+    let unbound = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get(&format!("/api/sessions/{session_id}/asset-groups")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(unbound["authorized_assets_count"], 0);
+    assert!(unbound["group_ids"].as_array().unwrap().is_empty());
+    let exploration = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get(&format!("/api/sessions/{session_id}/exploration")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(exploration["coverage"]["assets_total"], 0);
+    let denied = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/findings"),
+            json!({ "kind": "risk", "content": "未授权资产", "asset_ids": [asset_id] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::BAD_REQUEST, "未绑定组不能引用资产");
+
+    // 6) 资产组 CRUD：重名拒绝；建组 → 加成员
+    let group1 = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(post_json(
+                &harness,
+                "/api/asset-groups",
+                json!({ "name": "核心资产", "description": "核心业务" }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let group1_id = group1["group"]["id"].as_str().unwrap().to_string();
+    let duplicate = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/asset-groups",
+            json!({ "name": "核心资产" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST, "组名唯一");
+    let members = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(put_json(
+                &harness,
+                &format!("/api/asset-groups/{group1_id}/members"),
+                json!({ "asset_ids": [asset_id] }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(members["group"]["asset_ids"], json!([asset_id]));
+    assert_eq!(members["group"]["asset_count"], 1);
+    let bad_member = harness
+        .app
+        .clone()
+        .oneshot(put_json(
+            &harness,
+            &format!("/api/asset-groups/{group1_id}/members"),
+            json!({ "asset_ids": ["asset_missing"] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_member.status(), StatusCode::BAD_REQUEST);
+    let library = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get("/api/assets?kind=endpoint&q=admin"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(library["assets"][0]["groups"][0]["name"], "核心资产");
+
+    // 7) 会话绑定资产组 → 只授权组内资产
+    let bound = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(put_json(
+                &harness,
+                &format!("/api/sessions/{session_id}/asset-groups"),
+                json!({ "group_ids": [group1_id] }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(bound["group_ids"], json!([group1_id]));
+    assert_eq!(bound["authorized_assets_count"], 1);
+    let exploration = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get(&format!("/api/sessions/{session_id}/exploration")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(exploration["coverage"]["assets_total"], 1);
+    assert_eq!(exploration["coverage"]["covered"], 1, "有资产事实即覆盖");
+    assert_eq!(exploration["coverage"]["assets"][0]["id"], asset_id);
+    let denied = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/findings"),
+            json!({ "kind": "risk", "content": "组外资产", "asset_ids": [other_id] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::BAD_REQUEST, "组外资产不能锚定");
+    let finding = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/findings"),
+            json!({ "kind": "risk", "content": "管理后台暴露", "asset_ids": [asset_id] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(finding.status(), StatusCode::CREATED);
+    let exploration = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get(&format!("/api/sessions/{session_id}/exploration")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(exploration["coverage"]["assets"][0]["anchored"], true);
+    assert_eq!(exploration["coverage"]["assets"][0]["findings_count"], 1);
+
+    // 8) 多组绑定并集 + 解绑后收回授权
+    let group2 = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(post_json(
+                &harness,
+                "/api/asset-groups",
+                json!({ "name": "外网资产" }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let group2_id = group2["group"]["id"].as_str().unwrap().to_string();
+    let _ = harness
+        .app
+        .clone()
+        .oneshot(put_json(
+            &harness,
+            &format!("/api/asset-groups/{group2_id}/members"),
+            json!({ "asset_ids": [other_id] }),
+        ))
+        .await
+        .unwrap();
+    let two = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(put_json(
+                &harness,
+                &format!("/api/sessions/{session_id}/asset-groups"),
+                json!({ "group_ids": [group1_id, group2_id] }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(two["authorized_assets_count"], 2);
+    let one = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(put_json(
+                &harness,
+                &format!("/api/sessions/{session_id}/asset-groups"),
+                json!({ "group_ids": [group1_id] }),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(one["authorized_assets_count"], 1);
+    let bad_group = harness
+        .app
+        .clone()
+        .oneshot(put_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/asset-groups"),
+            json!({ "group_ids": ["agroup_missing"] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_group.status(), StatusCode::BAD_REQUEST);
+
+    // 9) 删除事实；删除资产 → 组成员/锚点/探索视图同步清理
+    let removed_fact = harness
+        .app
+        .clone()
+        .oneshot(delete_req(
+            &harness,
+            &format!("/api/assets/{asset_id}/facts/{fact_id}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(removed_fact.status(), StatusCode::OK);
+    let library = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get("/api/assets?kind=endpoint&q=admin"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        library["assets"][0]["asset_facts"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let removed = harness
+        .app
+        .clone()
+        .oneshot(delete_req(&harness, &format!("/api/assets/{asset_id}")))
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::OK);
+    let after = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get("/api/assets?kind=endpoint&q=admin"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(after["count"], 0);
+    let exploration = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get(&format!("/api/sessions/{session_id}/exploration")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(exploration["coverage"]["assets_total"], 0);
+    assert!(exploration["anchors"].as_array().unwrap().is_empty());
+    let missing = harness
+        .app
+        .clone()
+        .oneshot(patch_json(
+            &harness,
+            &format!("/api/assets/{asset_id}"),
+            json!({ "label": "x" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // 10) 删组同步解绑；创建会话时可直接带 asset_group_ids
+    let removed_group = harness
+        .app
+        .clone()
+        .oneshot(delete_req(&harness, &format!("/api/asset-groups/{group1_id}")))
+        .await
+        .unwrap();
+    assert_eq!(removed_group.status(), StatusCode::OK);
+    let after_groups = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get(&format!("/api/sessions/{session_id}/asset-groups")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(after_groups["group_ids"].as_array().unwrap().is_empty());
+
+    let bad_session = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/sessions",
+            json!({ "title": "bad-groups", "asset_group_ids": ["agroup_missing"] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_session.status(), StatusCode::BAD_REQUEST);
+    let with_groups = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/sessions",
+            json!({ "title": "with-groups", "asset_group_ids": [group2_id] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(with_groups.status(), StatusCode::CREATED);
+    let with_groups = body_json(with_groups).await;
+    let with_groups_id = with_groups["session"]["id"].as_str().unwrap().to_string();
+    let bound = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get(&format!(
+                "/api/sessions/{with_groups_id}/asset-groups"
+            )))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(bound["group_ids"], json!([group2_id]));
+    assert_eq!(bound["authorized_assets_count"], 1, "自动获得组内 other 资产");
+}
+
+#[tokio::test]
+async fn workspace_binding_archive_and_resource_toggle_end_to_end() {
+    let harness = harness();
+    let root = harness._dir.path().join("project-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_text = root.to_string_lossy().replace('\\', "/");
+
+    // 1. 绑定工作空间：自动信任 + 生成 AGENTS.md
+    let created = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/workspaces",
+            json!({ "name": "demo", "root_path": root_text }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED, "{}", body_text(created).await);
+    let workspace = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/workspaces",
+            json!({ "name": "dup", "root_path": root_text }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(workspace.status(), StatusCode::BAD_REQUEST, "同目录重复绑定应拒绝");
+    let listed = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get("/api/workspaces"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let row = &listed["workspaces"][0];
+    assert_eq!(row["name"], "demo");
+    assert_eq!(row["trusted"], true, "绑定即自动信任");
+    assert_eq!(row["has_agents_md"], true);
+    let workspace_id = row["id"].as_i64().unwrap();
+    let agents = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
+    assert!(agents.contains("wind-chalk:managed"));
+    assert!(agents.contains("sessions/<YYYYMMDD-HHMMSS>"));
+    assert!(agents.contains("scripts/"));
+    assert!(agents.contains("approver"));
+
+    // 2. 会话绑定工作空间（cwd = 工作空间根目录）
+    let session = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/sessions",
+            json!({ "title": "ws", "workspace_id": workspace_id }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(session.status(), StatusCode::CREATED);
+    let session = body_json(session).await;
+    let session_id = session["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(session["session"]["workspace_id"], workspace_id);
+    assert!(session["session"]["cwd"].as_str().unwrap().replace('\\', "/").ends_with("project-root"));
+    let output_dir = wc_server::workspaces::session_output_dir(&harness.state.store, &session_id)
+        .await
+        .expect("应能解析会话时间产物目录");
+    assert!(
+        output_dir.starts_with(root.join("sessions")),
+        "产物目录应在工作空间 sessions/ 下: {}",
+        output_dir.display()
+    );
+    for sub in ["report", "scripts", "doc", "artifacts", "evidence"] {
+        assert!(output_dir.join(sub).is_dir(), "缺少约定子目录 {sub}");
+    }
+
+    // 3. 归档 → 只读 → 取消归档
+    let archived = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/archive"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(archived.status(), StatusCode::OK);
+    let archived = body_json(archived).await;
+    assert!(archived["session"]["archived_at"].is_string());
+    let blocked = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/messages"),
+            json!({ "content": "hi" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::CONFLICT, "归档会话只读");
+    let current = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get("/api/sessions?archived=0"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(current["sessions"].as_array().unwrap().len(), 0, "当前会话不含归档");
+    let history = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get("/api/sessions?archived=1"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(history["sessions"].as_array().unwrap().len(), 1, "历史归档可查看");
+    let restored = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/unarchive"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(restored.status(), StatusCode::OK);
+    assert!(body_json(restored).await["session"]["archived_at"].is_null());
+
+    // 4. 提示资源：内置技能可查看正文、可停用/启用
+    let detail = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get("/api/skills/port-service-enum?scope=builtin"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(detail["resource"]["editable"], false);
+    assert!(detail["resource"]["content"].as_str().unwrap().contains("port_scan"));
+    let disabled = harness
+        .app
+        .clone()
+        .oneshot(put_json(
+            &harness,
+            "/api/skills/port-service-enum/enabled",
+            json!({ "enabled": false, "scope": "builtin" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(disabled.status(), StatusCode::OK);
+    let after = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get("/api/skills?cwd="))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let builtin = after["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "port-service-enum")
+        .unwrap();
+    assert_eq!(builtin["enabled"], false, "停用状态应持久化到资源列表");
+    let edit_builtin = harness
+        .app
+        .clone()
+        .oneshot(put_json(
+            &harness,
+            "/api/skills/port-service-enum",
+            json!({ "content": "x", "scope": "builtin" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(edit_builtin.status(), StatusCode::BAD_REQUEST, "内置技能不可修改");
+
+    // 5. approver 状态 + 模型自定义计价字段往返
+    let approver = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get("/api/approvals/approver"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(approver["approver_bound"], false);
+    assert_eq!(approver["auto_enabled"], true, "默认开启模型自动审批（需显式绑定 approver）");
+    let profile = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/model-profiles",
+            json!({
+                "name": "priced",
+                "protocol": "openai",
+                "base_url": "https://api.example.com/v1",
+                "model": "deepseek-chat",
+                "context_window": 128000,
+                "model_max_context": 128000,
+                "caps": { "cache": "automatic" },
+                "pricing": {
+                    "currency": "USD",
+                    "input_cache_miss": 0.27,
+                    "input_cache_hit": 0.07,
+                    "cache_write": 0.27,
+                    "output": 1.1
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(profile.status(), StatusCode::CREATED, "{}", body_text(profile).await);
+    let profiles = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get("/api/model-profiles"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(profiles["profiles"][0]["pricing"]["input_cache_hit"], 0.07);
+    assert_eq!(profiles["profiles"][0]["pricing"]["output"], 1.1);
+}
+
+#[tokio::test]
+async fn evidence_files_live_under_workspace_session_directory() {
+    let harness = harness();
+    let root = harness._dir.path().join("evidence-ws");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_text = wc_server::workspaces::normalize_dir_text(&root.to_string_lossy());
+    let workspace = harness
+        .state
+        .store
+        .create_workspace(wc_store::NewWorkspace {
+            name: "evidence-ws".into(),
+            root_path: root_text,
+            description: None,
+        })
+        .await
+        .unwrap();
+    let session = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/sessions",
+            json!({ "title": "ev", "workspace_id": workspace.id }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(session.status(), StatusCode::CREATED);
+    let session_id = body_json(session).await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let dir = wc_server::workspaces::evidence_dir_for_session(
+        &harness.state.store,
+        &session_id,
+        &harness.state.paths.evidence_dir,
+    )
+    .await;
+    let output_dir = wc_server::workspaces::session_output_dir(&harness.state.store, &session_id)
+        .await
+        .expect("应能解析会话时间产物目录");
+    assert_eq!(dir, output_dir.join("evidence"), "证据目录应在时间产物目录的 evidence/ 下");
+    assert!(dir.starts_with(&root), "证据目录必须在工作空间根目录内");
+
+    let row = harness
+        .state
+        .store
+        .write_evidence(
+            &dir,
+            wc_store::NewEvidence {
+                node_key: None,
+                session_id: session_id.clone(),
+                run_id: None,
+                tool_call_id: None,
+                kind: "tool_output".into(),
+                bytes: b"workspace evidence body".to_vec(),
+                mime: Some("text/plain".into()),
+                meta_json: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(std::path::Path::new(&row.path).is_file(), "row.path 应指向实际文件: {}", row.path);
+    assert!(
+        row.path.contains("/sessions/") && row.path.contains("/evidence/"),
+        "证据物理路径应在工作空间时间产物目录的 evidence/ 下: {}",
+        row.path
+    );
+    let raw = harness
+        .app
+        .clone()
+        .oneshot(get(&format!("/api/evidence/{}/raw", row.id)))
+        .await
+        .unwrap();
+    assert_eq!(raw.status(), StatusCode::OK);
+    assert_eq!(body_text(raw).await, "workspace evidence body");
+}
+
+
+#[tokio::test]
+async fn cidr_asset_matches_target_ip_scope_and_upsert_reuses_network_asset() {
+    use wc_tools::ToolEnv;
+
+    let h = harness();
+    let sid = "s_cidr_asset";
+    h.state
+        .store
+        .create_session(sid, Some("网段资产"), None)
+        .await
+        .unwrap();
+    // 目标范围只选了一个目标主机 192.168.1.16（不是整段字面）
+    let env = wc_server::tool_env::ServerToolEnv::new(
+        h.state.clone(),
+        sid.to_string(),
+        Default::default(),
+        r#"["192.168.1.16"]"#.to_string(),
+        Arc::new(std::sync::RwLock::new(wc_tools::TargetScope::empty())),
+        h.state.rate_limiter.clone(),
+    );
+
+    // 登记网段资产（掩码模式）
+    let upsert = env
+        .invoke(
+            "asset_upsert",
+            json!({"assets": [{"kind": "ip", "value": "192.168.1.0/24", "label": "内网段"}]}),
+        )
+        .await
+        .unwrap();
+    let cidr_id = upsert["results"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(upsert["results"][0]["value"], "192.168.1.0/24");
+
+    // 规划上下文：目标范围只含 192.168.1.16，网段资产仍应命中（不再要求新增 192.168.1.16 资产）
+    let ctx = env.invoke("plan_context", json!({})).await.unwrap();
+    let assets = ctx["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 1, "网段资产应命目标范围: {ctx}");
+    assert_eq!(assets[0]["id"], cidr_id);
+
+    // 资产查询按目标 IP 命中覆盖它的网段资产
+    let query = env
+        .invoke("asset_query", json!({"q": "ip:192.168.1.16"}))
+        .await
+        .unwrap();
+    assert_eq!(query["count"], 1, "{query}");
+    assert_eq!(query["assets"][0]["id"], cidr_id);
+    let outside = env
+        .invoke("asset_query", json!({"q": "ip:192.168.2.16"}))
+        .await
+        .unwrap();
+    assert_eq!(outside["count"], 0, "{outside}");
+
+    // P1-8：单 IP 与网段各自独立资产行（用 covers 关系表达包含），不再复用网段行
+    let single = env
+        .invoke(
+            "asset_upsert",
+            json!({"assets": [{"kind": "ip", "value": "192.168.1.16"}]}),
+        )
+        .await
+        .unwrap();
+    let single_id = single["results"][0]["id"].as_str().unwrap().to_string();
+    assert_ne!(single_id, cidr_id, "单 IP 应独立成行: {single}");
+    assert_eq!(single["results"][0]["value"], "192.168.1.16");
+    assert!(
+        single["results"][0].get("matched_cidr").is_none(),
+        "不再返回 matched_cidr 复用标记: {single}"
+    );
+    let all_ip = h.state.store.list_assets(Some("ip"), 0).await.unwrap();
+    assert_eq!(all_ip.len(), 2, "网段 + 单 IP 共两行");
+
+    // 事实可锚定到任一资产
+    let fact = env
+        .invoke(
+            "fact_record",
+            json!({"content": "192.168.1.16 开放 80", "asset_ids": [cidr_id, single_id]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fact["asset_ids"].as_array().unwrap().len(), 2);
+
+    // 资产库 HTTP 搜索能查到单 IP 资产
+    let listed = body_json(
+        h.app
+            .clone()
+            .oneshot(get("/api/assets?q=192.168.1.16"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        listed["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == single_id.as_str()),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn finding_creation_auto_reviews_with_approver_and_applies_threshold_rules() {
+    use std::sync::Mutex;
+
+    let harness = harness();
+    let verdict = Arc::new(Mutex::new(json!({
+        "conclusion": "supports",
+        "reason": "证据包含开放 80 端口的原始输出",
+        "confidence": 0.95,
+        "evidence_refs": []
+    })));
+    let approver_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let app_state_holder = (verdict.clone(), approver_requests.clone());
+    let mock_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+            let (verdict, sink) = app_state_holder.clone();
+            async move {
+                sink.lock().unwrap().push(request);
+                let text = verdict.lock().unwrap().to_string();
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    sse_text(&text),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_app).await;
+    });
+
+    let created_profile = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/model-profiles",
+            json!({
+                "name": "approver-mock",
+                "protocol": "openai",
+                "preset": "llama_cpp",
+                "base_url": format!("http://{addr}/v1"),
+                "model": "approver-model",
+                "context_window": 32768,
+                "model_max_context": 32768,
+                "caps": { "cache": "automatic" }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        created_profile.status(),
+        StatusCode::CREATED,
+        "{}",
+        body_text(created_profile).await
+    );
+    let bound = harness
+        .app
+        .clone()
+        .oneshot(put_json(
+            &harness,
+            "/api/roles",
+            json!({ "bindings": [
+                { "role": "approver", "profile": "approver-mock", "fallbacks": [] }
+            ] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bound.status(), StatusCode::OK, "{}", body_text(bound).await);
+
+    let workdir = harness.state.paths.home.join("work-finding");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let created_session = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            "/api/sessions",
+            json!({
+                "title": "finding-auto",
+                "workspace_id": bind_workspace_for_test(&harness, &workdir).await,
+            }),
+        ))
+        .await
+        .unwrap();
+    let session_id = body_json(created_session).await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 预置一条真实落盘的工具输出证据（创建 finding 时不传 evidence_ids，验证自动关联）。
+    let evidence_dir = workdir.join("evidence-test");
+    std::fs::create_dir_all(&evidence_dir).unwrap();
+    let evidence = harness
+        .state
+        .store
+        .write_evidence(
+            &evidence_dir,
+            wc_store::NewEvidence {
+                node_key: None,
+                session_id: session_id.clone(),
+                run_id: Some("r_finding_auto".to_string()),
+                tool_call_id: None,
+                kind: "tool_output".to_string(),
+                bytes: b"192.168.1.16 port scan: 80/tcp open http nginx".to_vec(),
+                mime: Some("text/plain".to_string()),
+                meta_json: Some(json!({"tool_name": "port_scan"}).to_string()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1) supports + 有效证据引用 → 自动 verified（verified_by=approver），提示含证据正文节选。
+    *verdict.lock().unwrap() = json!({
+        "conclusion": "supports",
+        "reason": "证据包含开放 80 端口的原始输出",
+        "confidence": 0.95,
+        "evidence_refs": [evidence.id]
+    });
+    let created = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/findings"),
+            json!({
+                "content": "192.168.1.16 80/tcp 开放 HTTP 服务",
+                "evidence_ids": [evidence.id]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED, "{}", body_text(created).await);
+    let finding1 = body_json(created).await["finding"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut review1 = None;
+    for _ in 0..100 {
+        let current = harness
+            .state
+            .store
+            .get_finding_review(&finding1)
+            .await
+            .unwrap();
+        if current
+            .as_ref()
+            .is_some_and(|r| r.verification_status == "verified")
+        {
+            review1 = current;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let review1 = review1.expect("supports + 有效证据引用应自动将 finding 标为 verified");
+    assert_eq!(review1.verified_by.as_deref(), Some("approver"), "{review1:?}");
+    assert!(review1.evidence_ids.contains(&evidence.id), "finding 应绑定显式证据: {review1:?}");
+    {
+        let reqs = approver_requests.lock().unwrap();
+        assert!(!reqs.is_empty(), "approver 应被自动调用");
+        let prompt = reqs[0]["messages"][1]["content"].as_str().unwrap_or("");
+        assert!(prompt.contains("80/tcp open http"), "审核提示必须带证据正文节选: {prompt}");
+    }
+
+    // 白板接口返回最新 model_verdict，供前端直接展示。
+    let board = body_json(
+        harness
+            .app
+            .clone()
+            .oneshot(get(&format!("/api/sessions/{session_id}/board")))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let f1_board = board["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == json!(finding1))
+        .expect("白板应包含该 finding");
+    assert_eq!(f1_board["model_verdict"]["conclusion"], "supports", "{f1_board}");
+    assert_eq!(f1_board["model_verdict"]["effective"], "supports", "{f1_board}");
+
+    // 2) contradicts → 保持 unverified，写中文备注，不自动标 false_positive。
+    *verdict.lock().unwrap() = json!({
+        "conclusion": "contradicts", "reason": "证据未覆盖该端口结论", "confidence": 0.9, "evidence_refs": []
+    });
+    let created2 = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/findings"),
+            json!({"content": "443 端口存在弱口令"}),
+        ))
+        .await
+        .unwrap();
+    let finding2 = body_json(created2).await["finding"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut rejected_note = false;
+    for _ in 0..100 {
+        if let Some(review) = harness.state.store.get_finding_review(&finding2).await.unwrap()
+            && review
+                .verification_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("证据不支持该结论")
+        {
+            assert_eq!(review.verification_status, "unverified", "{review:?}");
+            assert_ne!(review.verification_status, "false_positive");
+            rejected_note = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(rejected_note, "contradicts 应写入中文备注并保持 unverified");
+
+    // 3) supports 但无有效证据引用 → 降级 insufficient，写备注待人工，不改验证状态。
+    *verdict.lock().unwrap() = json!({
+        "conclusion": "supports", "reason": "证据相关性一般", "confidence": 0.6, "evidence_refs": []
+    });
+    let created3 = harness
+        .app
+        .clone()
+        .oneshot(post_json(
+            &harness,
+            &format!("/api/sessions/{session_id}/findings"),
+            json!({"content": "可能存在目录遍历"}),
+        ))
+        .await
+        .unwrap();
+    let finding3 = body_json(created3).await["finding"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut low_seen = false;
+    for _ in 0..100 {
+        let board = body_json(
+            harness
+                .app
+                .clone()
+                .oneshot(get(&format!("/api/sessions/{session_id}/board")))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let seen = board["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == json!(finding3)
+                && f["model_verdict"]["conclusion"] == "supports"
+                && f["model_verdict"]["effective"] == "insufficient");
+        if seen {
+            low_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(low_seen, "无效引用的 supports 应降级 insufficient 并写入审计");
+    let review3 = harness
+        .state
+        .store
+        .get_finding_review(&finding3)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(review3.verification_status, "unverified");
 }

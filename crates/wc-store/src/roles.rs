@@ -105,24 +105,53 @@ impl SqliteStore {
         Ok(snapshot)
     }
 
-    /// 读单个设置值（DB 覆盖 > 注册表默认）。
+    /// 读单个设置值（DB 覆盖 > 注册表默认）；DB 中损坏或类型不符的覆盖值回退默认并记 warn。
     pub async fn setting_value(&self, key: &str) -> Result<serde_json::Value> {
         let key = key.to_string();
         let stored = self.get_config(&format!("setting:{key}")).await?;
-        if let Some(text) = stored
-            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-        {
-            return Ok(value);
+        if let Some(text) = stored {
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(value) if settings::validate(&key, &value).is_ok() => return Ok(value),
+                Ok(_) => tracing::warn!(key = %key, "设置覆盖值不合法，回退默认值"),
+                Err(error) => {
+                    tracing::warn!(key = %key, %error, "设置覆盖值不是合法 JSON，回退默认值")
+                }
+            }
         }
         Ok(settings::default_value(&key).unwrap_or(serde_json::Value::Null))
     }
 
-    /// 写一批设置项（调用方负责先 `settings::validate_patch`）。
+    /// 写一批设置项（单事务；先全部校验通过再批量 upsert，任何非法项整体拒绝）。
     pub async fn set_settings(&self, patch: Vec<(String, serde_json::Value)>) -> Result<()> {
-        for (key, value) in patch {
-            self.set_config(&format!("setting:{key}"), &value).await?;
+        let problems = settings::validate_patch(&patch);
+        if !problems.is_empty() {
+            let detail = problems
+                .iter()
+                .map(|problem| format!("{}: {}", problem.field, problem.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(StoreError::Invalid(detail));
         }
-        Ok(())
+        let now = wc_core::clock::now_rfc3339();
+        self.db()
+            .run(move |conn| {
+                let transaction = conn.transaction_with_behavior(
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
+                for (key, value) in &patch {
+                    let value_json = serde_json::to_string(value).map_err(|error| {
+                        StoreError::Invalid(format!("设置值不是合法 JSON: {error}"))
+                    })?;
+                    transaction.execute(
+                        "INSERT INTO config_kv(key, value_json, updated_at) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                        params![format!("setting:{key}"), value_json, now],
+                    )?;
+                }
+                transaction.commit()?;
+                Ok(())
+            })
+            .await
     }
 
     /// 只列出 DB 中的设置覆盖项（不含注册表默认值）。
@@ -163,8 +192,20 @@ fn read_config_overrides(conn: &mut Connection) -> Result<Vec<(String, serde_jso
     for row in rows {
         let (key, value) = row?;
         let key = key.trim_start_matches("setting:").to_string();
-        let parsed =
-            serde_json::from_str::<serde_json::Value>(&value).unwrap_or(serde_json::Value::Null);
+        if settings::spec(&key).is_none() {
+            continue;
+        }
+        let parsed = match serde_json::from_str::<serde_json::Value>(&value) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                tracing::warn!(key = %key, %error, "忽略损坏的设置覆盖值（不是合法 JSON）");
+                continue;
+            }
+        };
+        if let Err(problem) = settings::validate(&key, &parsed) {
+            tracing::warn!(key = %key, message = %problem.message, "忽略不合法设置覆盖值，保留默认值");
+            continue;
+        }
         overrides.push((key, parsed));
     }
     Ok(overrides)
@@ -262,6 +303,7 @@ fn profile_from_row(row: &rusqlite::Row<'_>, id: i64) -> wc_core::ModelProfile {
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default(),
         enabled: row.get::<_, i64>(17).unwrap_or(1) != 0,
+        pricing: None,
     }
 }
 
@@ -305,6 +347,7 @@ mod tests {
                 ..Caps::default()
             },
             enabled: true,
+            pricing: None,
         }
     }
 

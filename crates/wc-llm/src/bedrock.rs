@@ -395,6 +395,10 @@ fn parse_bedrock_frame(frame: &Frame) -> Result<Vec<AssistantEvent>, LlmError> {
                         .get("cacheReadInputTokens")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0),
+                    cache_creation: usage
+                        .get("cacheWriteInputTokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
                 }));
             }
         }
@@ -468,6 +472,7 @@ mod tests {
                 ..Caps::default()
             },
             enabled: true,
+            pricing: None,
         }
     }
 
@@ -583,7 +588,8 @@ mod tests {
             AssistantEvent::Usage(Usage {
                 input: 30,
                 output: 7,
-                cache_read: 4
+                cache_read: 4,
+                cache_creation: 0
             })
         )));
         assert!(events.iter().any(|event| matches!(

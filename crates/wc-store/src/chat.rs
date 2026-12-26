@@ -34,6 +34,12 @@ pub struct SessionRow {
     /// 子代理角色（仅 `kind='subagent'`）。
     #[serde(default)]
     pub subagent_role: Option<String>,
+    /// 会话归档时间（`None` = 未归档）；归档会话只读，取消归档后可继续运行。
+    #[serde(default)]
+    pub archived_at: Option<String>,
+    /// 绑定的工作空间 id（`workspaces.id`）。
+    #[serde(default)]
+    pub workspace_id: Option<i64>,
 }
 
 fn default_session_kind() -> String {
@@ -72,13 +78,18 @@ pub struct MessageRow {
 /// 工具调用记录行。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolCallRow {
+    /// 内部审计记录 id（ULID；`tool_calls.id`）。
     pub id: String,
+    /// 模型给出的 tool_call id（普通列，可重复）。
+    pub call_id: String,
     pub session_id: String,
     pub run_id: Option<String>,
     pub tool_name: String,
     pub args_json: String,
     pub risk: String,
     pub status: String,
+    pub approval_id: Option<String>,
+    pub evidence_id: Option<String>,
     pub duration_ms: Option<i64>,
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
@@ -105,15 +116,32 @@ pub const TERMINAL_RUN_STATUSES: &[&str] = &[
 impl SqliteStore {
     // ---------- 会话 ----------
 
-    /// 会话列表（最近更新的在前）。
+    /// 会话列表（最近更新的在前，默认只看未归档）。
     pub async fn list_sessions(&self, limit: usize) -> Result<Vec<SessionRow>> {
+        self.list_sessions_filtered(limit, Some(false)).await
+    }
+
+    /// 会话列表；`archived = Some(true)` 只看归档、`Some(false)` 只看未归档、`None` 全部。
+    pub async fn list_sessions_filtered(
+        &self,
+        limit: usize,
+        archived: Option<bool>,
+    ) -> Result<Vec<SessionRow>> {
         let limit = limit.clamp(1, 200) as i64;
+        let clause = match archived {
+            Some(true) => " AND archived_at IS NOT NULL",
+            Some(false) => " AND archived_at IS NULL",
+            None => "",
+        };
+        let sql = format!(
+            "SELECT id, title, cwd, status, created_at, updated_at, active_run_id, cwd_trusted, \
+                    parent_session_id, kind, subagent_role, archived_at, workspace_id \
+             FROM sessions WHERE kind = 'chat'{clause} \
+             ORDER BY updated_at DESC, id DESC LIMIT ?1"
+        );
         self.db()
             .run(move |conn| {
-                let mut statement = conn.prepare(
-                    "SELECT id, title, cwd, status, created_at, updated_at, active_run_id, cwd_trusted, parent_session_id, kind, subagent_role
-                     FROM sessions WHERE kind = 'chat' ORDER BY updated_at DESC, id DESC LIMIT ?1",
-                )?;
+                let mut statement = conn.prepare(&sql)?;
                 let rows = statement.query_map(params![limit], row_to_session)?;
                 let mut sessions = Vec::new();
                 for row in rows {
@@ -162,6 +190,45 @@ impl SqliteStore {
             .await
     }
 
+    /// 归档 / 取消归档会话。归档时要求无活动运行；返回 false 表示会话不存在或有活动运行。
+    pub async fn set_session_archived(&self, id: &str, archived: bool) -> Result<bool> {
+        let id = id.to_string();
+        let now = wc_core::clock::now_rfc3339();
+        self.db()
+            .run(move |conn| {
+                let changed = if archived {
+                    conn.execute(
+                        "UPDATE sessions SET archived_at = ?2, updated_at = ?2
+                         WHERE id = ?1 AND archived_at IS NULL AND active_run_id IS NULL",
+                        params![id, now],
+                    )?
+                } else {
+                    conn.execute(
+                        "UPDATE sessions SET archived_at = NULL, updated_at = ?2
+                         WHERE id = ?1 AND archived_at IS NOT NULL",
+                        params![id, now],
+                    )?
+                };
+                Ok(changed > 0)
+            })
+            .await
+    }
+
+    /// 绑定或解绑会话的工作空间（`None` = 解绑，仅清 workspace_id，不动 cwd）。
+    pub async fn set_session_workspace(&self, id: &str, workspace_id: Option<i64>) -> Result<bool> {
+        let id = id.to_string();
+        let now = wc_core::clock::now_rfc3339();
+        self.db()
+            .run(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE sessions SET workspace_id = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, workspace_id, now],
+                )?;
+                Ok(changed > 0)
+            })
+            .await
+    }
+
     /// 删除会话及其从属行（消息、通道、游标、运行、工具调用、队列）。
     /// 会话级目标范围覆盖（JSON 数组字符串）；`None` 清空 = 继承全局设置。
     pub async fn set_session_target_scope(&self, id: &str, scope: Option<&str>) -> Result<bool> {
@@ -198,60 +265,28 @@ impl SqliteStore {
             .run(move |conn| {
                 let transaction =
                     conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                for table in [
-                    "channel_messages",
-                    "channel_cursors",
-                    "messages",
-                    "tool_calls",
-                    "run_queue",
-                    "runs",
-                    "evaluations",
-                    "context_compactions",
-                    "questions",
-                    "attachments",
-                    "session_role_bindings",
-                ] {
-                    transaction.execute(
-                        &format!("DELETE FROM {table} WHERE session_id = ?1"),
-                        params![id],
-                    )?;
-                }
-                // 计划：plan_nodes 引用 plans(id)，先删节点再删计划
-                transaction.execute(
-                    "DELETE FROM plan_nodes WHERE plan_id IN (SELECT id FROM plans WHERE session_id = ?1)",
-                    params![id],
-                )?;
-                transaction.execute("DELETE FROM plans WHERE session_id = ?1", params![id])?;
-                // 记忆：只删本会话的 L1 摘要（L2 日摘要 / L3 长期记忆保留）
-                transaction.execute(
-                    "DELETE FROM memory_entries WHERE scope = 'session' AND session_id = ?1",
-                    params![id],
-                )?;
-                // 证据：引用计数递减（行与文件留给 `wind-chalk gc` 按保留期回收）
-                transaction.execute(
-                    "UPDATE evidence SET ref_count = MAX(ref_count - 1, 0) WHERE session_id = ?1",
-                    params![id],
-                )?;
-                // 子代理：连同子会话一起清理（子会话存消息/通道/运行/审批等）。
-                let mut targets: Vec<String> = vec![id.clone()];
+                // 递归取整棵会话树（根 + 所有后代子/孙会话）
+                let mut tree: Vec<String> = Vec::new();
                 {
-                    let mut stmt = transaction.prepare(
-                        "SELECT id FROM sessions WHERE parent_session_id = ?1",
+                    let mut statement = transaction.prepare(
+                        "WITH RECURSIVE tree(id) AS (
+                             SELECT id FROM sessions WHERE id = ?1
+                             UNION ALL
+                             SELECT s.id FROM sessions s JOIN tree t ON s.parent_session_id = t.id
+                         )
+                         SELECT id FROM tree",
                     )?;
-                    let child_ids = stmt
-                        .query_map(params![id], |row| row.get::<_, String>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    targets.extend(child_ids);
+                    let rows =
+                        statement.query_map(params![id], |row| row.get::<_, String>(0))?;
+                    for row in rows {
+                        tree.push(row?);
+                    }
                 }
-                transaction.execute(
-                    "DELETE FROM subagents WHERE root_session_id = ?1",
-                    params![id],
-                )?;
-                for target in &targets {
-                    transaction.execute(
-                        "DELETE FROM subagents WHERE child_session_id = ?1",
-                        params![target],
-                    )?;
+                if tree.is_empty() {
+                    return Ok(false);
+                }
+                let root_exists = tree.iter().any(|item| item == &id);
+                for target in &tree {
                     for table in [
                         "channel_messages",
                         "channel_cursors",
@@ -259,19 +294,49 @@ impl SqliteStore {
                         "tool_calls",
                         "run_queue",
                         "runs",
-                        "evaluations",
                         "context_compactions",
                         "questions",
-                        "approvals",
                         "approval_grants",
+                        "approval_decisions",
                         "attachments",
                         "session_role_bindings",
+                        "llm_records",
+                        "memory_recalls",
+                        "memory_skips",
+                        "traffic_records",
+                        "exploration_facts",
+                        "exploration_edges",
+                        "exploration_anchors",
+                        "session_asset_groups",
+                        "session_discovered_assets",
+                        "asset_facts",
+                        "evidence_links",
+                        "board_tasks",
                     ] {
                         transaction.execute(
                             &format!("DELETE FROM {table} WHERE session_id = ?1"),
                             params![target],
                         )?;
                     }
+                    transaction.execute(
+                        "DELETE FROM finding_evidence WHERE finding_id IN
+                             (SELECT id FROM board_findings WHERE session_id = ?1)",
+                        params![target],
+                    )?;
+                    transaction.execute(
+                        "DELETE FROM finding_reviews WHERE finding_id IN
+                             (SELECT id FROM board_findings WHERE session_id = ?1)",
+                        params![target],
+                    )?;
+                    transaction.execute(
+                        "DELETE FROM finding_verifications WHERE finding_id IN
+                             (SELECT id FROM board_findings WHERE session_id = ?1)",
+                        params![target],
+                    )?;
+                    transaction.execute(
+                        "DELETE FROM board_findings WHERE session_id = ?1",
+                        params![target],
+                    )?;
                     transaction.execute(
                         "DELETE FROM plan_nodes WHERE plan_id IN (SELECT id FROM plans WHERE session_id = ?1)",
                         params![target],
@@ -285,27 +350,23 @@ impl SqliteStore {
                         params![target],
                     )?;
                     transaction.execute(
-                        "UPDATE evidence SET ref_count = MAX(ref_count - 1, 0) WHERE session_id = ?1",
-                        params![target],
-                    )?;
-                    transaction.execute(
-                        "DELETE FROM sessions WHERE id = ?1 AND kind = 'subagent'",
+                        "DELETE FROM subagents WHERE child_session_id = ?1 OR parent_run_id IN (SELECT id FROM runs WHERE session_id = ?1)",
                         params![target],
                     )?;
                 }
-                // 根会话自己的白板/情报一起删掉
                 transaction.execute(
-                    "DELETE FROM board_tasks WHERE session_id = ?1",
+                    "DELETE FROM subagents WHERE root_session_id = ?1",
                     params![id],
                 )?;
-                transaction.execute(
-                    "DELETE FROM board_findings WHERE session_id = ?1",
-                    params![id],
-                )?;
-                let changed =
-                    transaction.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+                let mut deleted = 0usize;
+                for target in &tree {
+                    deleted += transaction.execute(
+                        "DELETE FROM sessions WHERE id = ?1",
+                        params![target],
+                    )?;
+                }
                 transaction.commit()?;
-                Ok(changed > 0)
+                Ok(root_exists && deleted > 0)
             })
             .await
     }
@@ -314,7 +375,9 @@ impl SqliteStore {
 
     /// 新建运行，并把会话的 `active_run_id` 指过去（会话互斥，§3.4）。
     ///
-    /// 若会话已有活动运行（`active_run_id` 非空且指向非终态运行）则返回 `None`。
+    /// 同一事务内先清理陈旧状态：`active_run_id` 指向非活跃/不存在运行时会话恢复可用，
+    /// 残留 `running/queued` 的 runs/subagents 与 `running` 的 tool_calls 标 `interrupted`。
+    /// 若会话确有仍在运行的活跃 run 则返回 `None`。
     pub async fn create_run(&self, session_id: &str, goal: &str) -> Result<Option<RunRow>> {
         let session_id = session_id.to_string();
         let goal = goal.to_string();
@@ -324,6 +387,7 @@ impl SqliteStore {
                 let transaction = conn.transaction_with_behavior(
                     rusqlite::TransactionBehavior::Immediate,
                 )?;
+                let now = wc_core::clock::now_rfc3339();
                 let active: Option<Option<String>> = transaction
                     .query_row(
                         "SELECT active_run_id FROM sessions WHERE id = ?1",
@@ -334,10 +398,42 @@ impl SqliteStore {
                 let Some(active) = active else {
                     return Err(StoreError::SessionNotFound(session_id));
                 };
-                if active.as_deref().is_some_and(|run_id| !run_id.is_empty()) {
-                    return Ok(None);
+                if let Some(active_id) = active.as_deref().filter(|value| !value.is_empty()) {
+                    let status: Option<String> = transaction
+                        .query_row(
+                            "SELECT status FROM runs WHERE id = ?1 AND session_id = ?2",
+                            params![active_id, session_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    let stale = match status.as_deref() {
+                        Some(status) => TERMINAL_RUN_STATUSES.contains(&status),
+                        None => true,
+                    };
+                    if !stale {
+                        return Ok(None);
+                    }
+                    // 陈旧指针：清 active_run_id 并收尾僵尸行
+                    transaction.execute(
+                        "UPDATE sessions SET active_run_id = NULL, status = 'idle', updated_at = ?2 WHERE id = ?1",
+                        params![session_id, now],
+                    )?;
+                    transaction.execute(
+                        "UPDATE runs SET status = 'interrupted', ended_at = COALESCE(ended_at, ?2)
+                         WHERE session_id = ?1 AND status IN ('queued','running')",
+                        params![session_id, now],
+                    )?;
+                    transaction.execute(
+                        "UPDATE subagents SET status = 'interrupted', ended_at = COALESCE(ended_at, ?2), updated_at = ?2
+                         WHERE root_session_id = ?1 AND status IN ('queued','running')",
+                        params![session_id, now],
+                    )?;
+                    transaction.execute(
+                        "UPDATE tool_calls SET status = 'interrupted', ended_at = COALESCE(ended_at, ?2)
+                         WHERE session_id = ?1 AND status = 'running'",
+                        params![session_id, now],
+                    )?;
                 }
-                let now = wc_core::clock::now_rfc3339();
                 transaction.execute(
                     "INSERT INTO runs(id, session_id, goal, status, started_at)
                      VALUES (?1, ?2, ?3, 'running', ?4)",
@@ -346,10 +442,6 @@ impl SqliteStore {
                 transaction.execute(
                     "UPDATE sessions SET active_run_id = ?2, updated_at = ?3, status = 'active' WHERE id = ?1",
                     params![session_id, id, now],
-                )?;
-                transaction.execute(
-                    "UPDATE messages SET run_id = ?2 WHERE session_id = ?1 AND run_id IS NULL",
-                    params![session_id, id],
                 )?;
                 transaction.commit()?;
                 Ok(Some(RunRow {
@@ -367,7 +459,56 @@ impl SqliteStore {
             .await
     }
 
-    /// 更新运行状态；进入终态时释放会话的 `active_run_id`。
+    /// 启动修复：全库清理崩溃遗留的活跃指针与僵尸行（返回修复的会话数）。
+    pub async fn recover_interrupted_runs(&self) -> Result<usize> {
+        let now = wc_core::clock::now_rfc3339();
+        self.db()
+            .run(move |conn| {
+                let transaction = conn.transaction_with_behavior(
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
+                // 1) active_run_id 指向不存在或已终态 run 的会话 → 清指针、置 idle
+                let changed = transaction.execute(
+                    "UPDATE sessions SET active_run_id = NULL, status = 'idle', updated_at = ?1
+                     WHERE active_run_id IS NOT NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM runs r
+                            WHERE r.id = sessions.active_run_id
+                              AND r.session_id = sessions.id
+                              AND r.status NOT IN ('completed','cancelled','failed','interrupted','budget_exhausted','paused')
+                       )",
+                    params![now],
+                )?;
+                // 2) 残留活跃状态的 runs / subagents / tool_calls → interrupted
+                transaction.execute(
+                    "UPDATE runs SET status = 'interrupted', ended_at = COALESCE(ended_at, ?1)
+                     WHERE status IN ('queued','running')",
+                    params![now],
+                )?;
+                transaction.execute(
+                    "UPDATE subagents SET status = 'interrupted', ended_at = COALESCE(ended_at, ?1), updated_at = ?1
+                     WHERE status IN ('queued','running')",
+                    params![now],
+                )?;
+                transaction.execute(
+                    "UPDATE tool_calls SET status = 'interrupted', ended_at = COALESCE(ended_at, ?1)
+                     WHERE status = 'running'",
+                    params![now],
+                )?;
+                transaction.execute(
+                    "UPDATE sessions SET status = 'idle' WHERE active_run_id IS NULL AND status = 'active'",
+                    params![],
+                )?;
+                transaction.commit()?;
+                Ok(changed)
+            })
+            .await
+    }
+
+    /// 更新运行状态；进入终态时释放会话的 `active_run_id` 并把 `sessions.status` 同步为 `idle`/`active`。
+    ///
+    /// 已进入终态的运行不再接受更新（防止迟到的非终态更新覆盖 `cancelled`/`completed` 等）；
+    /// `error` 为 `None` 时保留已有错误信息。
     pub async fn set_run_status(
         &self,
         run_id: &str,
@@ -394,18 +535,35 @@ impl SqliteStore {
                 let Some(session_id) = session_id else {
                     return Err(StoreError::SessionNotFound(format!("run {run_id}")));
                 };
-                transaction.execute(
-                    "UPDATE runs SET status = ?2, error = ?3, ended_at = CASE WHEN ?4 THEN ?5 ELSE ended_at END
-                     WHERE id = ?1",
+                let changed = transaction.execute(
+                    "UPDATE runs SET status = ?2,
+                        error = COALESCE(?3, error),
+                        ended_at = CASE WHEN ?4 THEN COALESCE(ended_at, ?5) ELSE ended_at END
+                     WHERE id = ?1
+                       AND status NOT IN ('completed','cancelled','failed','interrupted','budget_exhausted','paused')",
                     params![run_id, status, error, i64::from(terminal), now],
                 )?;
+                if changed == 0 {
+                    // 已是终态（或 run 不存在之外的情况）：幂等忽略迟到更新
+                    transaction.commit()?;
+                    return Ok(());
+                }
                 if terminal {
                     transaction.execute(
-                        "UPDATE sessions SET active_run_id = NULL, updated_at = ?2
+                        "UPDATE sessions SET active_run_id = NULL, updated_at = ?2, status = 'idle'
                          WHERE id = ?1 AND active_run_id = ?3",
                         params![session_id, now, run_id],
                     )?;
+                } else {
+                    transaction.execute(
+                        "UPDATE sessions SET updated_at = ?2, status = 'active' WHERE id = ?1",
+                        params![session_id, now],
+                    )?;
                 }
+                transaction.execute(
+                    "UPDATE sessions SET status = CASE WHEN active_run_id IS NULL THEN 'idle' ELSE 'active' END WHERE id = ?1",
+                    params![session_id],
+                )?;
                 transaction.commit()?;
                 Ok(())
             })
@@ -526,6 +684,64 @@ impl SqliteStore {
             .await
     }
 
+    /// 单事务：追加一条消息并标记排队输入已消费（落库失败整体回滚，消息不丢、队列不被消费）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_message_and_consume(
+        &self,
+        session_id: &str,
+        run_id: Option<&str>,
+        role: &str,
+        content_json: &str,
+        queued_ids: &[i64],
+    ) -> Result<MessageRow> {
+        let session_id = session_id.to_string();
+        let run_id = run_id.map(str::to_string);
+        let role = role.to_string();
+        let content_json = content_json.to_string();
+        let queued_ids: Vec<i64> = queued_ids.to_vec();
+        let now = wc_core::clock::now_rfc3339();
+        self.db()
+            .run(move |conn| {
+                let transaction = conn.transaction_with_behavior(
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
+                let seq: i64 = transaction
+                    .query_row(
+                        "UPDATE sessions SET next_seq = next_seq + 1 WHERE id = ?1 RETURNING next_seq",
+                        params![session_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| StoreError::SessionNotFound(session_id.clone()))?;
+                transaction.execute(
+                    "INSERT INTO messages(session_id, run_id, channel_seq, role, content_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![session_id, run_id, seq, role, content_json, now],
+                )?;
+                let id = transaction.last_insert_rowid();
+                for queued_id in &queued_ids {
+                    transaction.execute(
+                        "UPDATE run_queue SET consumed_at = ?2 WHERE id = ?1 AND consumed_at IS NULL",
+                        params![queued_id, now],
+                    )?;
+                }
+                transaction.commit()?;
+                Ok(MessageRow {
+                    id,
+                    session_id,
+                    run_id,
+                    channel_seq: seq,
+                    role,
+                    content_json,
+                    provider: None,
+                    model: None,
+                    agent_role: None,
+                    created_at: now,
+                })
+            })
+            .await
+    }
+
     /// 会话历史（按 `channel_seq` 升序，取最近 `limit` 条）。
     pub async fn history(&self, session_id: &str, limit: usize) -> Result<Vec<MessageRow>> {
         let session_id = session_id.to_string();
@@ -563,49 +779,74 @@ impl SqliteStore {
 
     // ---------- 工具调用 ----------
 
-    /// 记一条工具调用（调用前后各写一次：结束时更新 status / duration）。
+    /// 工具调用开始：插入 `running` 行并返回内部审计记录 id（ULID）。
     #[allow(clippy::too_many_arguments)]
-    pub async fn record_tool_call(
+    pub async fn begin_tool_call(
         &self,
-        id: &str,
+        call_id: &str,
         session_id: &str,
         run_id: Option<&str>,
         tool_name: &str,
         args_json: &str,
         risk: &str,
-        status: &str,
-        duration_ms: Option<i64>,
-    ) -> Result<()> {
-        let id = id.to_string();
+    ) -> Result<String> {
+        let record_id = wc_core::ids::new_id("tc");
+        let record_id_for_row = record_id.clone();
+        let call_id = call_id.to_string();
         let session_id = session_id.to_string();
         let run_id = run_id.map(str::to_string);
         let tool_name = tool_name.to_string();
         let args_json = args_json.to_string();
         let risk = risk.to_string();
-        let status = status.to_string();
         let now = wc_core::clock::now_rfc3339();
         self.db()
             .run(move |conn| {
                 conn.execute(
-                    "INSERT INTO tool_calls(id, session_id, run_id, tool_name, args_json, risk, status,
-                                            started_at, ended_at, duration_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                     ON CONFLICT(id) DO UPDATE SET
-                         status = excluded.status,
-                         ended_at = excluded.ended_at,
-                         duration_ms = excluded.duration_ms",
+                    "INSERT INTO tool_calls(id, call_id, session_id, run_id, tool_name, args_json, risk,
+                                            status, started_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'running', ?8)",
                     params![
-                        id,
+                        record_id,
+                        call_id,
                         session_id,
                         run_id,
                         tool_name,
                         args_json,
                         risk,
-                        status,
-                        now,
-                        if duration_ms.is_some() { Some(now.clone()) } else { None },
-                        duration_ms
+                        now
                     ],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(record_id_for_row)
+    }
+
+    /// 工具调用结束：按内部记录 id 更新终态、耗时，可选回填 approval_id / evidence_id。
+    pub async fn finish_tool_call(
+        &self,
+        record_id: &str,
+        status: &str,
+        duration_ms: Option<i64>,
+        approval_id: Option<&str>,
+        evidence_id: Option<&str>,
+    ) -> Result<()> {
+        let record_id = record_id.to_string();
+        let status = status.to_string();
+        let approval_id = approval_id.map(str::to_string);
+        let evidence_id = evidence_id.map(str::to_string);
+        let now = wc_core::clock::now_rfc3339();
+        self.db()
+            .run(move |conn| {
+                conn.execute(
+                    "UPDATE tool_calls SET
+                        status = ?2,
+                        ended_at = ?3,
+                        duration_ms = ?4,
+                        approval_id = COALESCE(?5, approval_id),
+                        evidence_id = COALESCE(?6, evidence_id)
+                     WHERE id = ?1",
+                    params![record_id, status, now, duration_ms, approval_id, evidence_id],
                 )?;
                 Ok(())
             })
@@ -618,22 +859,25 @@ impl SqliteStore {
         self.db()
             .run(move |conn| {
                 let mut statement = conn.prepare(
-                    "SELECT id, session_id, run_id, tool_name, args_json, risk, status, duration_ms,
-                            started_at, ended_at
-                     FROM tool_calls WHERE run_id = ?1 ORDER BY started_at ASC, id ASC",
+                    "SELECT id, call_id, session_id, run_id, tool_name, args_json, risk, status,
+                            approval_id, evidence_id, duration_ms, started_at, ended_at
+                     FROM tool_calls WHERE run_id = ?1 ORDER BY started_at ASC, rowid ASC",
                 )?;
                 let rows = statement.query_map(params![run_id], |row| {
                     Ok(ToolCallRow {
                         id: row.get(0)?,
-                        session_id: row.get(1)?,
-                        run_id: row.get(2)?,
-                        tool_name: row.get(3)?,
-                        args_json: row.get(4)?,
-                        risk: row.get(5)?,
-                        status: row.get(6)?,
-                        duration_ms: row.get(7)?,
-                        started_at: row.get(8)?,
-                        ended_at: row.get(9)?,
+                        call_id: row.get(1)?,
+                        session_id: row.get(2)?,
+                        run_id: row.get(3)?,
+                        tool_name: row.get(4)?,
+                        args_json: row.get(5)?,
+                        risk: row.get(6)?,
+                        status: row.get(7)?,
+                        approval_id: row.get(8)?,
+                        evidence_id: row.get(9)?,
+                        duration_ms: row.get(10)?,
+                        started_at: row.get(11)?,
+                        ended_at: row.get(12)?,
                     })
                 })?;
                 let mut calls = Vec::new();
@@ -746,14 +990,18 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         parent_session_id: row.get(8)?,
         kind: row.get(9)?,
         subagent_role: row.get(10)?,
+        archived_at: row.get(11)?,
+        workspace_id: row.get(12)?,
     })
 }
+
+const SESSION_COLUMNS: &str = "id, title, cwd, status, created_at, updated_at, active_run_id, \
+    cwd_trusted, parent_session_id, kind, subagent_role, archived_at, workspace_id";
 
 fn get_session_sync(conn: &Connection, id: &str) -> Result<Option<SessionRow>> {
     Ok(conn
         .query_row(
-            "SELECT id, title, cwd, status, created_at, updated_at, active_run_id, cwd_trusted, parent_session_id, kind, subagent_role
-             FROM sessions WHERE id = ?1",
+            &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
             params![id],
             row_to_session,
         )
@@ -977,39 +1225,107 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_calls_are_upserted_by_id() {
+    async fn tool_calls_use_internal_id_and_allow_duplicate_call_ids() {
         let store = store();
         store.create_session("s_1", None, None).await.unwrap();
-        store
-            .record_tool_call(
-                "call_1",
-                "s_1",
-                Some("r_1"),
-                "ls",
-                "{}",
-                "low",
-                "running",
-                None,
-            )
+        store.create_session("s_2", None, None).await.unwrap();
+        let first = store
+            .begin_tool_call("call_1", "s_1", Some("r_1"), "ls", "{}", "low")
             .await
             .unwrap();
+        // 运行中即可查到 running 行
+        let running = store.tool_calls_for_run("r_1").await.unwrap();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].status, "running");
+        assert_eq!(running[0].call_id, "call_1");
         store
-            .record_tool_call(
-                "call_1",
-                "s_1",
-                Some("r_1"),
-                "ls",
-                "{}",
-                "low",
-                "ok",
-                Some(12),
-            )
+            .finish_tool_call(&first, "ok", Some(12), None, None)
+            .await
+            .unwrap();
+        // 另一会话用相同 call_id 调工具 → 独立审计行，不覆盖第一条
+        let second = store
+            .begin_tool_call("call_1", "s_2", Some("r_2"), "pwd", "{}", "low")
+            .await
+            .unwrap();
+        assert_ne!(first, second);
+        store
+            .finish_tool_call(&second, "ok", Some(5), None, None)
             .await
             .unwrap();
         let calls = store.tool_calls_for_run("r_1").await.unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].status, "ok");
         assert_eq!(calls[0].duration_ms, Some(12));
+        let calls2 = store.tool_calls_for_run("r_2").await.unwrap();
+        assert_eq!(calls2.len(), 1);
+        assert_eq!(calls2[0].tool_name, "pwd");
+    }
+
+    #[tokio::test]
+    async fn create_run_repairs_stale_active_pointer_and_zombie_rows() {
+        let store = store();
+        store.create_session("s_1", None, None).await.unwrap();
+        // 模拟崩溃遗留：active_run_id 指向一个 running run + running 子代理
+        store
+            .db()
+            .run(|conn| {
+                conn.execute(
+                    "INSERT INTO runs(id, session_id, goal, status, started_at) VALUES ('r_old','s_1','g','running','2026-01-01')",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE sessions SET active_run_id = 'r_old', status = 'active' WHERE id = 's_1'",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO subagents(id, root_session_id, child_session_id, name, instruction, status, created_at, updated_at)
+                     VALUES ('sub_1','s_1','child_1','n','i','running','2026-01-01','2026-01-01')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // 启动修复（serve 启动时调用）清理崩溃遗留
+        store.recover_interrupted_runs().await.unwrap();
+        let run = store
+            .create_run("s_1", "new goal")
+            .await
+            .unwrap()
+            .expect("启动修复后新 run 可创建");
+        assert_eq!(run.status, "running");
+        let old = store.get_run("r_old").await.unwrap().unwrap();
+        assert_eq!(old.status, "interrupted");
+        let sub = store.get_subagent("sub_1").await.unwrap().unwrap();
+        assert_eq!(sub.status, "interrupted");
+        // 恢复后会话 status=active；完成后回到 idle
+        let session = store.get_session("s_1").await.unwrap().unwrap();
+        assert_eq!(session.status, "active");
+        store
+            .set_run_status(&run.id, "completed", None)
+            .await
+            .unwrap();
+        let session = store.get_session("s_1").await.unwrap().unwrap();
+        assert_eq!(session.status, "idle");
+        assert!(session.active_run_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn terminal_run_status_is_not_overwritten_by_late_updates() {
+        let store = store();
+        store.create_session("s_1", None, None).await.unwrap();
+        let run = store.create_run("s_1", "g").await.unwrap().unwrap();
+        store
+            .set_run_status(&run.id, "cancelled", Some("user cancelled"))
+            .await
+            .unwrap();
+        store
+            .set_run_status(&run.id, "running", None)
+            .await
+            .unwrap();
+        let stored = store.get_run(&run.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, "cancelled", "终态不应被迟到更新覆盖");
+        assert_eq!(stored.error.as_deref(), Some("user cancelled"));
     }
 
     #[tokio::test]
@@ -1050,5 +1366,158 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_session_cleans_exploration_assets_revisions_and_reviews() {
+        let store = store();
+        store.create_session("s_1", None, None).await.unwrap();
+        let asset = store
+            .upsert_asset(crate::assets::NewAsset {
+                created_session_id: Some("s_1".into()),
+                kind: "domain".into(),
+                value: "example.com".into(),
+                label: None,
+                attributes_json: None,
+                source_tool: None,
+                evidence_id: None,
+            })
+            .await
+            .unwrap();
+        store
+            .add_asset_fact(crate::assets::NewAssetFact {
+                session_id: "s_1".into(),
+                asset_id: asset.id.clone(),
+                fact_type: "fingerprint".into(),
+                value: "nginx".into(),
+                evidence_id: None,
+                source_tool: None,
+            })
+            .await
+            .unwrap();
+        store
+            .add_exploration_fact(crate::exploration::NewExplorationFact {
+                session_id: "s_1".into(),
+                run_id: None,
+                node_key: Some("T1".into()),
+                kind: "fact".into(),
+                fact_type: "result".into(),
+                content: "x".into(),
+                asset_ids: vec![asset.id.clone()],
+                evidence_ids: vec![],
+                source: "executor".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .add_exploration_edge(crate::exploration::NewExplorationEdge {
+                session_id: "s_1".into(),
+                src_type: "node".into(),
+                src_id: "T1".into(),
+                rel: "yields".into(),
+                dst_type: "fact".into(),
+                dst_id: "efact_1".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .add_exploration_anchor(crate::exploration::NewExplorationAnchor {
+                session_id: "s_1".into(),
+                node_type: "node".into(),
+                node_id: "T1".into(),
+                asset_id: asset.id.clone(),
+            })
+            .await
+            .unwrap();
+        store
+            .save_plan(crate::plans::NewPlan {
+                id: "p_1".into(),
+                session_id: "s_1".into(),
+                run_id: "r_1".into(),
+                objective: "x".into(),
+                revision: 0,
+                status: "active".into(),
+                analysis: None,
+                nodes: vec![],
+            })
+            .await
+            .unwrap();
+        let finding = store
+            .add_board_finding(crate::board::NewBoardFinding {
+                session_id: "s_1".into(),
+                run_id: None,
+                task_id: None,
+                kind: Some("risk".into()),
+                content: "x".into(),
+                source: None,
+            })
+            .await
+            .unwrap();
+        store
+            .update_finding_verification(
+                &finding.id,
+                crate::review::VerificationActor::Human,
+                crate::review::FindingVerificationPatch {
+                    verification_note: Some("ok".into()),
+                    verified_by: Some("user".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(store.delete_session("s_1").await.unwrap());
+        let remaining: i64 = store
+            .db()
+            .run(|conn| {
+                let mut total = 0i64;
+                for table in [
+                    "exploration_facts",
+                    "exploration_edges",
+                    "exploration_anchors",
+                    "finding_reviews",
+                    "finding_verifications",
+                ] {
+                    let count: i64 =
+                        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                            row.get(0)
+                        })?;
+                    total += count;
+                }
+                Ok(total)
+            })
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0, "删除会话后不应残留探索图/修订/审核行");
+        // 资产库是全局的：资产与资产事实保留；会话级绑定/发现授权必须清掉
+        let global_assets: i64 = store
+            .db()
+            .run(|conn| {
+                let assets: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM assets", [], |row| row.get(0))?;
+                let facts: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM asset_facts", [], |row| row.get(0))?;
+                Ok(assets + facts)
+            })
+            .await
+            .unwrap();
+        assert_eq!(global_assets, 1, "全局资产保留；会话级资产事实随会话清理");
+        let leftovers: i64 = store
+            .db()
+            .run(|conn| {
+                let mut total = 0i64;
+                for table in ["session_asset_groups", "session_discovered_assets"] {
+                    let count: i64 = conn.query_row(
+                        &format!("SELECT COUNT(*) FROM {table} WHERE session_id = 's_1'"),
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    total += count;
+                }
+                Ok(total)
+            })
+            .await
+            .unwrap();
+        assert_eq!(leftovers, 0, "会话资产组绑定与发现授权应随会话清理");
     }
 }

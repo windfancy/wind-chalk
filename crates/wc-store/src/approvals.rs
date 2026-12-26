@@ -20,6 +20,9 @@ pub struct ApprovalDecisionRow {
     /// `human` / `turbo` / `rule` / `system` / `timeout`
     pub decided_by: String,
     pub reason: Option<String>,
+    /// 模型审批的结构化建议（decision/reason/confidence/evidence_refs）。
+    #[serde(default)]
+    pub details_json: Option<String>,
     pub created_at: String,
 }
 
@@ -36,6 +39,7 @@ pub struct NewApprovalDecision {
     pub decision: String,
     pub decided_by: String,
     pub reason: Option<String>,
+    pub details_json: Option<String>,
 }
 
 fn decision_from_row(row: &Row<'_>) -> rusqlite::Result<ApprovalDecisionRow> {
@@ -51,11 +55,12 @@ fn decision_from_row(row: &Row<'_>) -> rusqlite::Result<ApprovalDecisionRow> {
         decision: row.get(8)?,
         decided_by: row.get(9)?,
         reason: row.get(10)?,
-        created_at: row.get(11)?,
+        details_json: row.get(11)?,
+        created_at: row.get(12)?,
     })
 }
 
-const COLUMNS: &str = "id, approval_id, session_id, run_id, tool_name, args_hash, risk, rule_hit, decision, decided_by, reason, created_at";
+const COLUMNS: &str = "id, approval_id, session_id, run_id, tool_name, args_hash, risk, rule_hit, decision, decided_by, reason, details_json, created_at";
 
 impl SqliteStore {
     pub async fn insert_approval_decision(
@@ -67,8 +72,8 @@ impl SqliteStore {
         self.db()
             .run(move |conn| {
                 conn.execute(
-                    "INSERT INTO approval_decisions (id, approval_id, session_id, run_id, tool_name, args_hash, risk, rule_hit, decision, decided_by, reason, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    "INSERT INTO approval_decisions (id, approval_id, session_id, run_id, tool_name, args_hash, risk, rule_hit, decision, decided_by, reason, details_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         id,
                         input.approval_id,
@@ -81,6 +86,7 @@ impl SqliteStore {
                         input.decision,
                         input.decided_by,
                         input.reason,
+                        input.details_json,
                         now,
                     ],
                 )?;
@@ -95,6 +101,29 @@ impl SqliteStore {
     }
 
     /// 列出审批决定（按时间倒序；可按会话过滤）。
+    /// 按会话 + 业务类型（如 `finding_review`）查询审批/审核记录，避免被大量工具审批挤掉。
+    pub async fn list_approval_decisions_for_tool(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        limit: usize,
+    ) -> Result<Vec<ApprovalDecisionRow>> {
+        let session_id = session_id.to_string();
+        let tool_name = tool_name.to_string();
+        let limit = limit.clamp(1, 1000) as i64;
+        self.db()
+            .run(move |conn| {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {COLUMNS} FROM approval_decisions WHERE session_id = ?1 AND tool_name = ?2 ORDER BY created_at DESC, rowid DESC LIMIT ?3"
+                ))?;
+                let rows = stmt
+                    .query_map(rusqlite::params![session_id, tool_name, limit], decision_from_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
     pub async fn list_approval_decisions(
         &self,
         session_id: Option<&str>,

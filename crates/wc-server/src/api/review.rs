@@ -198,7 +198,7 @@ pub async fn update_finding_verification(
     let decision = plan_verification(&rv, &body, &actor, &now).map_err(validation)?;
     let updated = state
         .store
-        .update_finding_verification(&id, decision.patch)
+        .update_finding_verification(&id, wc_store::VerificationActor::Human, decision.patch)
         .await
         .map_err(HttpError::from)?
         .ok_or_else(|| HttpError::new(ErrorCode::NotFound, "finding 不存在"))?;
@@ -238,6 +238,7 @@ pub fn finding_with_review(
         "source": finding.source,
         "created_at": finding.created_at,
         "verification_status": review.verification_status,
+        "fix_status": finding.fix_status,
         "poe_level": review.poe_level,
         "verification_note": review.verification_note,
         "evidence_ids": review.evidence_ids,
@@ -327,6 +328,7 @@ pub async fn retest_finding(
         .store
         .update_finding_verification(
             &id,
+            wc_store::VerificationActor::Human,
             wc_store::FindingVerificationPatch {
                 verification_status: Some("needs_retest".to_string()),
                 retest_count: Some(rv.retest_count + 1),
@@ -384,6 +386,50 @@ pub async fn list_finding_verifications(
     Ok(Json(json!({
         "finding_id": finding.id,
         "verifications": verifications,
+    })))
+}
+
+// ---------------------------------------------------------------- approver 模型核验建议（0.3.4）
+
+/// `POST /api/evidence/{id}/model-verify`：让 approver 角色核验证据真实性（仅建议 + 审计）。
+pub async fn verify_evidence_with_model(
+    State(state): State<Arc<AppState>>,
+    Path(evidence_id): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    let evidence = state
+        .store
+        .get_evidence(&evidence_id)
+        .await
+        .map_err(HttpError::from)?
+        .ok_or_else(|| HttpError::new(ErrorCode::NotFound, format!("证据不存在: {evidence_id}")))?;
+    let verdict =
+        crate::approver::evaluate_evidence(&state, &evidence.session_id, &evidence).await?;
+    Ok(Json(json!({
+        "evidence_id": evidence.id,
+        "verdict": verdict,
+    })))
+}
+
+/// `POST /api/findings/{id}/model-review`：让 approver 角色审核 finding（写审计；
+/// 置信 ≥0.8 时 accept→verified、reject→写拒绝备注，与创建时自动审核同一规则）。
+pub async fn review_finding_with_model(
+    State(state): State<Arc<AppState>>,
+    Path(finding_id): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    let finding = state
+        .store
+        .get_board_finding(&finding_id)
+        .await
+        .map_err(HttpError::from)?
+        .ok_or_else(|| HttpError::new(ErrorCode::NotFound, format!("finding 不存在: {finding_id}")))?;
+    let outcome =
+        crate::approver::evaluate_finding(&state, &finding.session_id, &finding).await?;
+    Ok(Json(json!({
+        "finding_id": finding.id,
+        "assessment": outcome.assessment,
+        "review": outcome.review,
+        "applied": outcome.applied,
+        "min_confidence": crate::approver::AUTO_REVIEW_MIN_CONFIDENCE,
     })))
 }
 

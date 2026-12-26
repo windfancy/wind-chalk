@@ -1,7 +1,8 @@
 //! 通知渠道：webhook / feishu / dingtalk 推送 + 测试 + 投递记录。
 //!
-//! 触发事件：`run.completed` / `run.failed` / `run.cancelled` / `subagent.finished` /
-//! `approval.pending` / `question.pending`。渠道可订阅事件（空 = 全部）。
+//! 触发事件：`run.completed` / `run.failed` / `run.cancelled` / `run.paused` /
+//! `run.budget_exhausted` / `subagent.finished` / `approval.pending` / `question.pending`。
+//! 渠道可订阅事件（空 = 全部）。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,17 +15,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use wc_store::{NewNotifyChannel, NotifyChannelPatch, NotifyChannelRow};
-use wc_tools::{ApprovalDecision, ApprovalHandler, ApprovalRequest};
+use wc_tools::{ApprovalDecision, ApprovalHandler, ApprovalRequest, ApprovalResolution};
 
 use crate::error::HttpError;
 use crate::state::AppState;
 use wc_core::ErrorCode;
 
 /// 支持订阅的事件目录。
-pub const EVENT_CATALOG: [&str; 6] = [
+pub const EVENT_CATALOG: [&str; 8] = [
     "run.completed",
     "run.failed",
     "run.cancelled",
+    "run.paused",
+    "run.budget_exhausted",
     "subagent.finished",
     "approval.pending",
     "question.pending",
@@ -82,7 +85,15 @@ pub async fn dispatch(state: &Arc<AppState>, event: &str, payload: Value) {
         if !channel.enabled || !channel_subscribes(&channel, event) {
             continue;
         }
-        let result = send_channel(&channel, event, &payload, timeout_seconds).await;
+        let secret = match decrypt_secret(state, channel.secret.as_deref()) {
+            Ok(secret) => secret,
+            Err(error) => {
+                tracing::warn!(channel = %channel.id, "通知渠道密钥解密失败：{}", error.inner().message);
+                None
+            }
+        };
+        let result =
+            send_channel(&channel, secret.as_deref(), event, &payload, timeout_seconds).await;
         let record = state
             .store
             .insert_notify_delivery(
@@ -98,7 +109,7 @@ pub async fn dispatch(state: &Arc<AppState>, event: &str, payload: Value) {
             tracing::warn!(%error, "写通知投递记录失败");
         }
     }
-    let _ = state.store.prune_notify_deliveries(500).await;
+    let _ = state.store.prune_notify_deliveries(1000).await;
 }
 
 fn channel_subscribes(channel: &NotifyChannelRow, event: &str) -> bool {
@@ -117,6 +128,8 @@ fn event_title(event: &str) -> &'static str {
         "run.completed" => "运行完成",
         "run.failed" => "运行失败",
         "run.cancelled" => "运行已取消",
+        "run.paused" => "运行已暂停",
+        "run.budget_exhausted" => "运行预算耗尽",
         "subagent.finished" => "子代理结束",
         "approval.pending" => "待审批",
         "question.pending" => "待回答",
@@ -155,8 +168,173 @@ fn event_text(event: &str, payload: &Value) -> String {
     }
 }
 
+/// 加密通知密钥（API 输入 → DB 存储格式 `enc:<hex>`）。
+fn encrypt_secret(state: &AppState, plain: Option<&str>) -> Result<Option<String>, HttpError> {
+    let Some(secret) = plain.map(str::trim).filter(|secret| !secret.is_empty()) else {
+        return Ok(None);
+    };
+    let blob = state
+        .secrets
+        .encrypt(secret)
+        .map_err(HttpError::from)?;
+    Ok(Some(format!("enc:{}", hex::encode(blob))))
+}
+
+/// 解密 DB 里存储的通知密钥。
+fn decrypt_secret(state: &AppState, stored: Option<&str>) -> Result<Option<String>, HttpError> {
+    let Some(stored) = stored.map(str::trim).filter(|stored| !stored.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(hex_blob) = stored.strip_prefix("enc:") else {
+        return Err(HttpError::new(
+            ErrorCode::Validation,
+            "通知渠道密钥格式无效，请重新填写保存",
+        ));
+    };
+    let blob = hex::decode(hex_blob)
+        .map_err(|_| HttpError::new(ErrorCode::Validation, "通知渠道密钥格式无效，请重新填写保存"))?;
+    let plain = state
+        .secrets
+        .decrypt(&blob)
+        .map_err(HttpError::from)?;
+    Ok(Some(plain))
+}
+
+/// 手写 HMAC-SHA256（RFC 2104），避免额外引入 hmac crate。
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    const BLOCK: usize = 64;
+    let mut normalized = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        normalized[..32].copy_from_slice(&digest);
+    } else {
+        normalized[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_pad = [0x36u8; BLOCK];
+    let mut outer_pad = [0x5cu8; BLOCK];
+    for index in 0..BLOCK {
+        inner_pad[index] ^= normalized[index];
+        outer_pad[index] ^= normalized[index];
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut result = [0u8; 32];
+    result.copy_from_slice(&out);
+    result
+}
+
+/// 解析 URL 的 scheme 与 host/port（仅支持标准 http/https 形式）。
+fn parse_url_target(url: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    if let Some(stripped) = authority.strip_prefix('[') {
+        let (host, tail) = stripped.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|port| port.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        Some((scheme, host.to_ascii_lowercase(), port))
+    } else {
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) => (
+                host.to_string(),
+                port.parse::<u16>().unwrap_or(default_port),
+            ),
+            None => (authority.to_string(), default_port),
+        };
+        if host.is_empty() {
+            return None;
+        }
+        Some((scheme, host.to_ascii_lowercase(), port))
+    }
+}
+
+fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || octets[0] == 0
+                || (octets[0] == 100 && (64..128).contains(&octets[1]))
+                || (octets[0] == 169 && octets[1] == 254)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_multicast()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| is_private_ip(std::net::IpAddr::V4(mapped)))
+        }
+    }
+}
+
+/// 校验通知目标 URL：仅 http/https，默认拦截私网/环回/链路本地目标（解析后 IP 也检查）。
+async fn check_url_target(url: &str, allow_private: bool) -> Result<(), HttpError> {
+    let Some((_scheme, host, port)) = parse_url_target(url) else {
+        return Err(bad_request("通知 URL 必须以 http:// 或 https:// 开头且格式合法"));
+    };
+    if allow_private {
+        return Ok(());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_private_ip(ip) {
+            return Err(bad_request(
+                "通知 URL 指向私网/环回地址；如确需本地推送请开启设置 notify.allow_private_urls",
+            ));
+        }
+        return Ok(());
+    }
+    let resolved = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| bad_request(format!("通知 URL 域名无法解析：{host}")))?;
+    let mut any = false;
+    for addr in resolved {
+        any = true;
+        if is_private_ip(addr.ip()) {
+            return Err(bad_request(
+                "通知 URL 解析到私网/环回地址；如确需本地推送请开启设置 notify.allow_private_urls",
+            ));
+        }
+    }
+    if !any {
+        return Err(bad_request(format!("通知 URL 域名无法解析：{host}")));
+    }
+    Ok(())
+}
+
+async fn allow_private_urls(state: &AppState) -> bool {
+    wc_core::settings::bool_or(
+        Some(&effective_setting(state, "notify.allow_private_urls").await),
+        "notify.allow_private_urls",
+    )
+}
+
 async fn send_channel(
     channel: &NotifyChannelRow,
+    secret: Option<&str>,
     event: &str,
     payload: &Value,
     timeout_seconds: u64,
@@ -183,17 +361,29 @@ async fn send_channel(
     };
     let request = match channel.kind.as_str() {
         "webhook" => {
-            let mut request = client.post(&channel.url).json(&json!({
+            let body = match serde_json::to_string(&json!({
                 "event": event,
                 "title": title,
                 "text": text,
                 "ts": wc_core::clock::now_ms(),
                 "data": payload,
-            }));
-            if let Some(secret) = channel.secret.as_deref()
-                && !secret.is_empty()
-            {
-                request = request.header("x-wc-secret", secret);
+            })) {
+                Ok(body) => body,
+                Err(error) => {
+                    return SendResult {
+                        ok: false,
+                        status_code: None,
+                        error: Some(format!("序列化通知内容失败: {error}")),
+                    };
+                }
+            };
+            let mut request = client
+                .post(&channel.url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.clone());
+            if let Some(secret) = secret.filter(|secret| !secret.is_empty()) {
+                let signature = hmac_sha256(secret.as_bytes(), body.as_bytes());
+                request = request.header("x-wc-signature", format!("sha256={}", hex::encode(signature)));
             }
             request
         }
@@ -283,12 +473,7 @@ fn channel_to_json(channel: &NotifyChannelRow) -> Value {
     })
 }
 
-fn validate_channel_fields(
-    name: &str,
-    kind: &str,
-    url: &str,
-    events: &[String],
-) -> Result<(), HttpError> {
+fn validate_channel_fields(name: &str, kind: &str, events: &[String]) -> Result<(), HttpError> {
     if name.trim().is_empty() {
         return Err(bad_request("通知渠道名称不能为空"));
     }
@@ -300,10 +485,6 @@ fn validate_channel_fields(
             "不支持的通知渠道类型：{kind}（允许 {}）",
             KINDS.join("/")
         )));
-    }
-    let url = url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(bad_request("通知 URL 必须以 http:// 或 https:// 开头"));
     }
     for event in events {
         if !EVENT_CATALOG.contains(&event.as_str()) {
@@ -361,17 +542,16 @@ pub async fn create_notify_channel(
 ) -> Result<(StatusCode, Json<Value>), HttpError> {
     let kind = body.kind.trim().to_ascii_lowercase();
     let url = body.url.trim().to_string();
-    validate_channel_fields(&body.name, &kind, &url, &body.events)?;
+    validate_channel_fields(&body.name, &kind, &body.events)?;
+    check_url_target(&url, allow_private_urls(&state).await).await?;
+    let secret = encrypt_secret(&state, body.secret.as_deref())?;
     let channel = state
         .store
         .create_notify_channel(NewNotifyChannel {
             name: body.name.trim().to_string(),
             kind,
             url,
-            secret: body
-                .secret
-                .map(|secret| secret.trim().to_string())
-                .filter(|secret| !secret.is_empty()),
+            secret,
             events: events_to_json(&body.events),
             enabled: body.enabled.unwrap_or(true),
         })
@@ -423,12 +603,19 @@ pub async fn update_notify_channel(
         .events
         .clone()
         .unwrap_or_else(|| serde_json::from_str(&existing.events).unwrap_or_default());
-    validate_channel_fields(&name, &kind, &url, &events_owned)?;
+    validate_channel_fields(&name, &kind, &events_owned)?;
+    check_url_target(&url, allow_private_urls(&state).await).await?;
+    let secret = match body.secret.as_deref() {
+        // 显式传空串 = 清除密钥
+        Some(text) if text.trim().is_empty() => Some(String::new()),
+        Some(text) => encrypt_secret(&state, Some(text))?.or(Some(String::new())),
+        None => None,
+    };
     let patch = NotifyChannelPatch {
         name: Some(name.trim().to_string()),
         kind: Some(kind),
         url: Some(url),
-        secret: body.secret.map(|secret| secret.trim().to_string()),
+        secret,
         events: body.events.map(|events| events_to_json(&events)),
         enabled: body.enabled,
     };
@@ -479,7 +666,8 @@ pub async fn test_notify_channel(
         "title": "测试通知",
         "text": "这是一条来自 wind-chalk 的测试通知，看到它说明渠道配置可用。",
     });
-    let result = send_channel(&channel, "test", &payload, timeout_seconds).await;
+    let secret = decrypt_secret(&state, channel.secret.as_deref())?;
+    let result = send_channel(&channel, secret.as_deref(), "test", &payload, timeout_seconds).await;
     let _ = state
         .store
         .insert_notify_delivery(
@@ -491,7 +679,7 @@ pub async fn test_notify_channel(
             result.error.clone(),
         )
         .await;
-    let _ = state.store.prune_notify_deliveries(500).await;
+    let _ = state.store.prune_notify_deliveries(1000).await;
     Ok(Json(json!({
         "ok": result.ok,
         "status_code": result.status_code,
@@ -522,6 +710,10 @@ pub async fn list_notify_deliveries(
 pub struct NotifyingApprovalHandler {
     inner: Arc<crate::approvals::ApprovalRegistry>,
     state: Arc<AppState>,
+    /// 本轮运行的多角色运行时（approver 角色自动审批用）。
+    runtime: Arc<wc_llm::ModelRuntime>,
+    /// 本轮生效设置快照（审批自动开关 / 风险上限 / 超时）。
+    settings: std::collections::HashMap<String, Value>,
     session_id: String,
     run_id: String,
 }
@@ -530,12 +722,16 @@ impl NotifyingApprovalHandler {
     pub fn new(
         inner: Arc<crate::approvals::ApprovalRegistry>,
         state: Arc<AppState>,
+        runtime: Arc<wc_llm::ModelRuntime>,
+        settings: std::collections::HashMap<String, Value>,
         session_id: String,
         run_id: String,
     ) -> Self {
         Self {
             inner,
             state,
+            runtime,
+            settings,
             session_id,
             run_id,
         }
@@ -544,6 +740,16 @@ impl NotifyingApprovalHandler {
 
 #[async_trait]
 impl ApprovalHandler for NotifyingApprovalHandler {
+    async fn decide_resolved(&self, request: ApprovalRequest) -> ApprovalResolution {
+        // 模型自动审批：仅在开关开启、风险档不超上限且置信度达标时自动 allow_once；否则回落人工。
+        if let Some(resolution) =
+            crate::approver::review_tool_call(&self.runtime, &request, &self.settings).await
+        {
+            return resolution;
+        }
+        ApprovalResolution::human(self.decide(request).await)
+    }
+
     async fn decide(&self, request: ApprovalRequest) -> ApprovalDecision {
         dispatch_async(
             &self.state,

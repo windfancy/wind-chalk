@@ -1,4 +1,4 @@
-//! 任务白板（agent 侧类型与工具名）：任务下发 / 状态更新 / 验收 / 关键情报共享。
+//! 任务白板（agent 侧类型与工具名）：任务下发 / 状态更新 / 关键情报共享。
 
 use serde::{Deserialize, Serialize};
 
@@ -13,10 +13,9 @@ pub const TASK_STATUSES: &[&str] = &[
     "pending",
     "dispatched",
     "in_progress",
-    "review",
     "done",
-    "rejected",
     "failed",
+    "skipped",
 ];
 
 /// 一条白板任务。
@@ -82,6 +81,21 @@ pub struct BoardFinding {
     pub kind: String,
     pub content: String,
     pub source: Option<String>,
+    pub created_at: String,
+}
+
+/// 一条探索事实（`exploration_facts`：已确认 / 已否定 / 发现；供跨节点、跨子代理共享）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExplorationFact {
+    pub id: String,
+    pub node_key: Option<String>,
+    /// `fact` 已确认 / `negative` 已否定 / `finding` 发现。
+    pub kind: String,
+    pub fact_type: String,
+    pub content: String,
+    pub asset_ids: Vec<String>,
+    pub evidence_ids: Vec<String>,
+    pub source: String,
     pub created_at: String,
 }
 

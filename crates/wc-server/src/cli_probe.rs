@@ -417,6 +417,7 @@ fn parse_help(text: &str, subcommand: Option<&str>) -> ParsedHelp {
     let mut pending: Option<ParsedFlag> = None;
     let mut subcommands: Vec<Subcommand> = Vec::new();
     let mut required_positionals: Vec<String> = Vec::new();
+    let mut optional_positionals: Vec<String> = Vec::new();
     let mut usage: Option<String> = None;
     let mut section = Section::Other;
     let mut seen_usage = false;
@@ -494,14 +495,25 @@ fn parse_help(text: &str, subcommand: Option<&str>) -> ParsedHelp {
                 if indent == 0 {
                     continue;
                 }
-                let lower = trimmed.to_ascii_lowercase();
-                let _ = lower;
-                if (trimmed.starts_with('<') || trimmed.starts_with('['))
-                    && trimmed.starts_with('<')
+                if trimmed.starts_with('<')
                     && let Some(end) = trimmed.find('>')
+                    && end > 1
                 {
-                    let name = &trimmed[1..end];
-                    required_positionals.push(name.to_string());
+                    required_positionals.push(trimmed[1..end].to_string());
+                } else if trimmed.starts_with('[')
+                    && let Some(end) = trimmed.find(']')
+                    && end > 1
+                {
+                    let inner = trimmed[1..end].trim();
+                    // 只收集像位置参数名的项（跳过 [OPTIONS]/[flags] 等占位段）
+                    if !inner.is_empty()
+                        && !inner
+                            .chars()
+                            .all(|ch| ch.is_ascii_uppercase() || ch == '_')
+                        && !inner.eq_ignore_ascii_case("options")
+                    {
+                        optional_positionals.push(inner.to_string());
+                    }
                 }
             }
             Section::Flags => {
@@ -548,8 +560,13 @@ fn parse_help(text: &str, subcommand: Option<&str>) -> ParsedHelp {
         .unwrap_or_default();
 
     let usage_ref = usage.as_deref().unwrap_or("");
-    let (params, template_tokens) =
-        build_schema_and_template(usage_ref, subcommand, &flags, &required_positionals);
+    let (params, template_tokens) = build_schema_and_template(
+        usage_ref,
+        subcommand,
+        &flags,
+        &required_positionals,
+        &optional_positionals,
+    );
     let template = template_tokens.join(" ");
 
     ParsedHelp {
@@ -609,14 +626,15 @@ fn parse_flag_spec(flags_part: &str) -> Option<ParsedFlag> {
             continue;
         }
         // 非 - 开头的 token：可能是 <METAVAR> 或 Go flag 类型
-        if token.starts_with('<') {
-            takes_value = true;
-            kind = "string";
-            metavar = Some(
-                token
-                    .trim_matches(|ch| ch == '<' || ch == '>' || ch == '[' || ch == ']')
-                    .to_string(),
-            );
+        if token.starts_with('<') || token.starts_with('[') {
+            let inner = token
+                .trim_matches(|ch| ch == '<' || ch == '>' || ch == '[' || ch == ']')
+                .trim_start_matches('=');
+            if !inner.is_empty() {
+                takes_value = true;
+                kind = "string";
+                metavar = Some(inner.to_string());
+            }
             continue;
         }
         match token.to_ascii_lowercase().as_str() {
@@ -776,6 +794,7 @@ fn build_schema_and_template(
     subcommand: Option<&str>,
     flags: &[ParsedFlag],
     required_positionals: &[String],
+    optional_positionals: &[String],
 ) -> (Value, Vec<String>) {
     let mut properties: BTreeMap<String, Value> = BTreeMap::new();
     let mut required: Vec<String> = Vec::new();
@@ -817,7 +836,29 @@ fn build_schema_and_template(
                         .map(|flag| sanitize_key(&flag.key))
                         .unwrap_or_else(|| sanitize_key(flag_token.trim_start_matches('-')))
                 });
-            let (kind, takes_value, description) = match &matched {
+            let is_boolean_flag = matched
+                .as_ref()
+                .is_some_and(|flag| !flag.takes_value);
+            if is_boolean_flag {
+                if let Some(flag) = &matched {
+                    consumed_flags.push(flag.key.clone());
+                    let mut desc = flag.description.trim().to_string();
+                    if desc.is_empty() {
+                        desc = format!("布尔开关（{}）", flag_token);
+                    }
+                }
+                properties.insert(
+                    placeholder.clone(),
+                    json!({
+                        "type": "boolean",
+                        "description": format!("布尔开关（{}），true 时追加该 flag", flag_token),
+                    }),
+                );
+                // 布尔 flag 不需要值占位符，模板只带 flag 本身
+                template.push(flag_token);
+                continue;
+            }
+            let (kind, description) = match &matched {
                 Some(flag) => {
                     consumed_flags.push(flag.key.clone());
                     let mut desc = flag.description.trim().to_string();
@@ -826,19 +867,10 @@ fn build_schema_and_template(
                     } else {
                         desc.push_str(&format!("（必填，参数 {}）", flag_token));
                     }
-                    (
-                        if flag.takes_value {
-                            flag.kind
-                        } else {
-                            "string"
-                        },
-                        true,
-                        desc,
-                    )
+                    (flag.kind, desc)
                 }
-                None => ("string", true, format!("必填参数（{}）", flag_token)),
+                None => ("string", format!("必填参数（{}）", flag_token)),
             };
-            let _ = takes_value;
             properties.insert(
                 placeholder.clone(),
                 json!({ "type": kind, "description": description }),
@@ -863,6 +895,20 @@ fn build_schema_and_template(
         }
     }
 
+    for name in optional_positionals {
+        let placeholder = sanitize_key(name);
+        if properties.contains_key(&placeholder) {
+            continue;
+        }
+        properties.insert(
+            placeholder,
+            json!({
+                "type": "string",
+                "description": format!("位置参数 {name}（可选）")
+            }),
+        );
+    }
+
     for flag in flags {
         if consumed_flags.iter().any(|key| key == &flag.key) {
             continue;
@@ -883,16 +929,12 @@ fn build_schema_and_template(
         if !flag.description.trim().is_empty() {
             schema.insert("description".to_string(), json!(flag.description.trim()));
         }
-        if flag.takes_value {
-            schema.insert(
-                "x-flag".to_string(),
-                json!(format!(
-                    "{}{}",
-                    if flag.long.is_some() { "--" } else { "-" },
-                    flag.key
-                )),
-            );
-        }
+        let flag_text = flag
+            .long
+            .as_ref()
+            .map(|long| format!("--{long}"))
+            .unwrap_or_else(|| format!("-{}", flag.short.clone().unwrap_or_else(|| flag.key.clone())));
+        schema.insert("x-flag".to_string(), json!(flag_text));
         properties.insert(key, Value::Object(schema));
     }
 

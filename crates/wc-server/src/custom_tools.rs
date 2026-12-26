@@ -375,7 +375,7 @@ pub fn save(
     if let Some((script_path, code)) = pending_script {
         std::fs::create_dir_all(&script_dir)
             .map_err(|error| format!("创建脚本目录失败: {error}"))?;
-        std::fs::write(&script_path, &code).map_err(|error| format!("写入脚本失败: {error}"))?;
+        crate::prompts::write_atomic(&script_path, &code)?;
     }
     let new_script_file = match &spec {
         CustomToolSpec::Script { file, .. } => Some(file.clone()),
@@ -388,7 +388,7 @@ pub fn save(
     }
     let text =
         serde_json::to_string_pretty(&specs).map_err(|error| format!("序列化失败: {error}"))?;
-    std::fs::write(&config_path, text).map_err(|error| format!("写入失败: {error}"))?;
+    crate::prompts::write_atomic(&config_path, &text)?;
     // 更新后清掉不再使用的旧脚本文件（运行时变化或脚本→HTTP）
     if let Some(CustomToolSpec::Script { file: old_file, .. }) = &existing
         && Some(old_file) != new_script_file.as_ref()
@@ -396,7 +396,12 @@ pub fn save(
         && !old_file.contains('/')
         && !old_file.contains('\\')
     {
-        let _ = std::fs::remove_file(script_dir.join(old_file));
+        let old_path = script_dir.join(old_file);
+        if let Err(error) = std::fs::remove_file(&old_path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %old_path.display(), %error, "清理旧自定义工具脚本失败");
+        }
     }
     Ok(config_path)
 }
@@ -433,11 +438,16 @@ pub fn delete(paths: &Paths, cwd: Option<&Path>, scope: &str, name: &str) -> Res
         && !file.contains('/')
         && !file.contains('\\')
     {
-        let _ = std::fs::remove_file(script_dir.join(file));
+        let script_path = script_dir.join(file);
+        if let Err(error) = std::fs::remove_file(&script_path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %script_path.display(), %error, "清理自定义工具脚本失败");
+        }
     }
     let text =
         serde_json::to_string_pretty(&specs).map_err(|error| format!("序列化失败: {error}"))?;
-    std::fs::write(&config_path, text).map_err(|error| format!("写入失败: {error}"))?;
+    crate::prompts::write_atomic(&config_path, &text)?;
     Ok(true)
 }
 

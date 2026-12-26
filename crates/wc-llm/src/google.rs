@@ -193,7 +193,19 @@ impl Provider for GoogleProvider {
         })
         .await?;
 
-        let parser = sse_parser(Box::new(parse_google));
+        // 跨帧全局工具序号：Gemini 每帧的 parts 从 0 重新开始编号，且 functionCall 通常无 id，
+        // 若不跨帧递增序号，第二帧起的并行工具会全部落到 index 0 被合并坏。
+        let mut next_tool_index = 0usize;
+        let parser = sse_parser(Box::new(move |value: &Value| {
+            let mut events = parse_google(value)?;
+            for event in &mut events {
+                if let AssistantEvent::ToolCallDelta { index, .. } = event {
+                    *index = next_tool_index;
+                    next_tool_index += 1;
+                }
+            }
+            Ok(events)
+        }));
         Ok(framed_stream(
             byte_stream(response),
             Duration::from_secs(self.policy.timeouts.total_s),
@@ -220,19 +232,22 @@ fn parse_google(value: &Value) -> Result<Vec<AssistantEvent>, LlmError> {
     }
 
     if let Some(usage) = value.get("usageMetadata") {
+        let cache_read = usage
+            .get("cachedContentTokenCount")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        let prompt = usage
+            .get("promptTokenCount")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
         events.push(AssistantEvent::Usage(Usage {
-            input: usage
-                .get("promptTokenCount")
-                .and_then(|value| value.as_u64())
-                .unwrap_or(0),
+            input: prompt.saturating_sub(cache_read),
             output: usage
                 .get("candidatesTokenCount")
                 .and_then(|value| value.as_u64())
                 .unwrap_or(0),
-            cache_read: usage
-                .get("cachedContentTokenCount")
-                .and_then(|value| value.as_u64())
-                .unwrap_or(0),
+            cache_read,
+            cache_creation: 0,
         }));
     }
 
@@ -328,6 +343,7 @@ mod tests {
                 ..Caps::default()
             },
             enabled: true,
+            pricing: None,
         }
     }
 
@@ -447,9 +463,10 @@ mod tests {
         assert!(events.iter().any(|event| matches!(
             event,
             AssistantEvent::Usage(Usage {
-                input: 13,
+                input: 11,
                 output: 4,
-                cache_read: 2
+                cache_read: 2,
+                cache_creation: 0
             })
         )));
         assert!(events.contains(&AssistantEvent::Finish {

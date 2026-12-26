@@ -566,11 +566,41 @@ impl Tool for ScriptTool {
                 );
             }
         };
-        process.env("WC_TOOL_ARGS", args.to_string());
+        // 参数 JSON 过大接近 Windows 环境块上限（32KB）时改走临时参数文件：
+        // 脚本可从 WC_TOOL_ARGS_FILE 读完整 JSON（WC_TOOL_ARGS 置为空对象占位）。
+        let args_text = args.to_string();
+        let mut temp_args_file: Option<std::path::PathBuf> = None;
+        if args_text.len() > 16_000 {
+            let args_path = std::env::temp_dir().join(format!(
+                "wc-tool-args-{}.json",
+                wc_core::ids::new_id("args")
+            ));
+            if std::fs::write(&args_path, args_text.as_bytes()).is_ok() {
+                process.env(
+                    "WC_TOOL_ARGS_FILE",
+                    args_path.to_string_lossy().to_string(),
+                );
+                process.env("WC_TOOL_ARGS", "{}");
+                temp_args_file = Some(args_path);
+            } else {
+                process.env("WC_TOOL_ARGS", &args_text);
+            }
+        } else {
+            process.env("WC_TOOL_ARGS", &args_text);
+        }
         process.env("WC_TOOL_NAME", self.spec.name());
         process.env("WC_WORKDIR", ctx.workdir.to_string_lossy().to_string());
         let timeout = self.spec.timeout_seconds();
-        run_external_shell(ctx, &mut process, json!({ "timeout_seconds": timeout })).await
+        let outcome =
+            run_external_shell(ctx, &mut process, json!({ "timeout_seconds": timeout })).await;
+        // 用完清理临时参数文件（脚本进程已退出/被终止）。
+        if let Some(path) = temp_args_file
+            && let Err(error) = std::fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %path.display(), %error, "清理自定义工具临时参数文件失败");
+        }
+        outcome
     }
 }
 

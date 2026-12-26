@@ -14,6 +14,7 @@ pub(super) async fn compact_now(
 ) -> bool {
     let config = spec.compaction;
     let threshold = config.threshold(spec.context_window);
+    let tokens_before = crate::context::request_tokens(system_text, tool_specs, messages);
     publish(
         spec,
         Channel::Context,
@@ -22,10 +23,19 @@ pub(super) async fn compact_now(
         json!({
             "manager": ManagerKind::Execution.as_str(),
             "threshold": threshold,
-            "tokens_before": crate::context::request_tokens(system_text, tool_specs, messages),
+            "tokens_before": tokens_before,
             "forced": force,
         }),
     );
+
+    // 低于阈值时只记录判定，不构造视图也不调 compactor（判定口径=实际发给 provider 的原始视图）。
+    if !force && !crate::context::should_compact(&config, spec.context_window, tokens_before) {
+        let outcome =
+            CompactionOutcome::skipped("below_threshold", threshold, tokens_before, messages.len());
+        publish_compaction(spec, ManagerKind::Execution, &outcome);
+        record_compaction_row(spec, ManagerKind::Execution, &outcome).await;
+        return false;
+    }
 
     // system prompt 不进压缩（它本身是固定前缀）；压完再摆回去。
     let mut view = ContextView {
@@ -39,13 +49,24 @@ pub(super) async fn compact_now(
         last_compaction: None,
     };
     let pinned = PinnedItems::from_messages(&view.messages);
-    let (outcome, stats) = view
+    let (mut outcome, stats) = view
         .maybe_compact(roles, &config, system_text, tool_specs, &pinned, force)
         .await;
     let mut restored = Vec::with_capacity(view.messages.len() + 1);
     restored.push(ChatMessage::system(system_text.to_string()));
     restored.extend(view.messages);
     *messages = restored;
+    // 缓存友好：只在压缩边界（前缀本就会重写）按设置折叠一次更早的大工具输出；
+    // 日常轮次绝不逐轮滑动折叠，否则前缀每轮变化导致缓存命中率降到 80% 左右。
+    if outcome.status == CompactionStatus::Done {
+        *messages = crate::context::fold_old_tool_results(
+            messages,
+            spec.keep_recent_tool_results,
+            spec.fold_tool_result_min_chars,
+        );
+        outcome.tokens_after = crate::context::request_tokens(system_text, tool_specs, messages);
+        outcome.messages_after = messages.len();
+    }
 
     for stat in &stats {
         record_call(spec, stat, Some(turn)).await;
@@ -85,30 +106,6 @@ pub(super) async fn record_compaction_row(
     }
 }
 
-/// 对 Plan / Evaluation 管理器的上下文视图做一次压缩判定（阈值同源，§4.4）。
-pub(super) async fn compact_aux_view(
-    spec: &RunSpec,
-    roles: &Arc<wc_llm::ModelRuntime>,
-    manager: ManagerKind,
-    text: &str,
-    turn: usize,
-) {
-    if text.trim().is_empty() {
-        return;
-    }
-    let config = spec.compaction;
-    let mut view = ContextView::new(manager, spec.context_window);
-    view.messages.push(ChatMessage::user(text));
-    let (outcome, stats) = view
-        .maybe_compact(roles, &config, "", &[], &PinnedItems::default(), false)
-        .await;
-    for stat in &stats {
-        record_call(spec, stat, Some(turn)).await;
-    }
-    publish_compaction(spec, manager, &outcome);
-    record_compaction_row(spec, manager, &outcome).await;
-}
-
 pub(super) fn compaction_event_kind(status: CompactionStatus) -> &'static str {
     match status {
         CompactionStatus::Done => "compaction.done",
@@ -146,6 +143,9 @@ pub(super) fn publish_compaction(
 }
 
 /// 把排队输入（steer / followup）注入上下文；返回注入条数。
+///
+/// 逐条通过 `append_queued_message` 在单事务内写 `messages` 并标记 `run_queue.consumed_at`：
+/// 落库失败整体回滚、队列不被消费、消息不丢。
 pub(super) async fn inject_queued(
     spec: &RunSpec,
     messages: &mut Vec<ChatMessage>,
@@ -166,20 +166,25 @@ pub(super) async fn inject_queued(
         } else {
             content.text.clone()
         };
-        let _ = spec
+        match spec
             .store
-            .append_message(
+            .append_queued_message(
                 &spec.session_id,
                 Some(&spec.run_id),
                 "user",
                 &MessageContent::text(&text).to_json(),
-                None,
-                None,
-                None,
+                &[item.id],
             )
-            .await;
-        messages.push(ChatMessage::user(text));
-        count += 1;
+            .await
+        {
+            Ok(_) => {
+                messages.push(ChatMessage::user(text));
+                count += 1;
+            }
+            Err(error) => {
+                tracing::warn!(%error, queued_id = item.id, "排队输入落库失败，已回滚保留在队列");
+            }
+        }
     }
     count
 }

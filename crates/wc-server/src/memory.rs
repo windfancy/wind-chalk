@@ -39,6 +39,11 @@ pub fn entry_from_row(row: MemoryRow) -> MemoryEntry {
             .as_deref()
             .and_then(|text| serde_json::from_str::<Relation>(text).ok()),
         status: row.status,
+        asset_ids: serde_json::from_str::<Vec<String>>(&row.asset_ids_json).unwrap_or_default(),
+        evidence_ids: serde_json::from_str::<Vec<String>>(&row.evidence_ids_json)
+            .unwrap_or_default(),
+        scope_key: row.scope_key,
+        valid_until: row.valid_until.filter(|s| !s.is_empty()),
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
@@ -63,6 +68,11 @@ pub fn new_memory_from_entry(entry: &MemoryEntry, layer: &str) -> NewMemory {
             .and_then(|relation| serde_json::to_string(relation).ok()),
         status: entry.status.clone(),
         source_json: Some(json!({ "kind": "extract" }).to_string()),
+        asset_ids_json: serde_json::to_string(&entry.asset_ids).unwrap_or_else(|_| "[]".to_string()),
+        evidence_ids_json: serde_json::to_string(&entry.evidence_ids)
+            .unwrap_or_else(|_| "[]".to_string()),
+        scope_key: entry.scope_key.clone(),
+        valid_until: entry.valid_until.clone(),
     }
 }
 
@@ -112,6 +122,8 @@ fn days_ago(day: &str, n: i64) -> Option<String> {
 pub struct SqliteMemoryStore {
     store: Arc<SqliteStore>,
     rejected_ttl_days: i64,
+    scope_key: String,
+    scope_isolated: bool,
 }
 
 impl SqliteMemoryStore {
@@ -119,12 +131,21 @@ impl SqliteMemoryStore {
         Self {
             store,
             rejected_ttl_days: 30,
+            scope_key: String::new(),
+            scope_isolated: true,
         }
     }
 
     /// 设置拒绝候选的静默天数（`memory.rejected_ttl_days`，0 = 不记住拒绝）。
     pub fn with_rejected_ttl_days(mut self, days: i64) -> Self {
         self.rejected_ttl_days = days.max(0);
+        self
+    }
+
+    /// 设置会话授权范围标签与隔离开关（经验召回按授权范围过滤）。
+    pub fn with_scope(mut self, scope_key: impl Into<String>, isolated: bool) -> Self {
+        self.scope_key = scope_key.into();
+        self.scope_isolated = isolated;
         self
     }
 }
@@ -174,7 +195,25 @@ impl MemoryStore for SqliteMemoryStore {
             })
             .await
             .map_err(|error| error.to_string())?;
-        entries.extend(l3.into_iter().map(entry_from_row));
+        // 方案 B：L3 只召回经验层（经验/约定/习惯），并按授权范围隔离；
+        // 资产/端点/CVE/证据等结构化事实由探索图承载，不在此重复。
+        // 过期经验（valid_until 早于当天）不召回。
+        let today = wc_core::clock::local_day_string();
+        let l3: Vec<MemoryEntry> = l3
+            .into_iter()
+            .map(entry_from_row)
+            .filter(|entry| {
+                matches!(
+                    entry.kind,
+                    MemoryKind::Experience | MemoryKind::Convention | MemoryKind::Habit
+                ) && !wc_agent::memory::is_expired(entry, &today)
+                    && (!self.scope_isolated
+                        || self.scope_key.is_empty()
+                        || entry.scope_key.is_empty()
+                        || entry.scope_key == self.scope_key)
+            })
+            .collect();
+        entries.extend(l3);
         Ok(entries)
     }
 
@@ -524,10 +563,22 @@ pub async fn remember(store: &SqliteStore, input: RememberInput) -> Result<Memor
     entry.status = "accepted".to_string();
     let mut row_input = new_memory_from_entry(&entry, layer);
     row_input.source_json = Some(json!({ "kind": "user" }).to_string());
-    let row = store
-        .insert_memory(row_input)
-        .await
-        .map_err(|error| error.to_api())?;
+    // L2 每日摘要同一天只保留一行（唯一索引 + 按行合并），手工写入也走 upsert。
+    let row = if scope == MemoryScope::Daily {
+        store
+            .upsert_daily_summary(
+                entry.day.as_deref().unwrap_or(""),
+                &entry.text,
+                Some(&json!({ "kind": "user" }).to_string()),
+            )
+            .await
+            .map_err(|error| error.to_api())?
+    } else {
+        store
+            .insert_memory(row_input)
+            .await
+            .map_err(|error| error.to_api())?
+    };
     Ok(entry_from_row(row))
 }
 
@@ -1111,6 +1162,10 @@ mod tests {
                 relation_json: None,
                 status: "accepted".into(),
                 source_json: None,
+                asset_ids_json: "[]".into(),
+                evidence_ids_json: "[]".into(),
+                scope_key: String::new(),
+                valid_until: None,
             })
             .await
             .unwrap();
@@ -1129,6 +1184,10 @@ mod tests {
                 relation_json: None,
                 status: "accepted".into(),
                 source_json: None,
+                asset_ids_json: "[]".into(),
+                evidence_ids_json: "[]".into(),
+                scope_key: String::new(),
+                valid_until: None,
             })
             .await
             .unwrap();

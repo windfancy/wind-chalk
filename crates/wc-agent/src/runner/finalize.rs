@@ -46,18 +46,25 @@ pub(super) async fn finalize(
     usage: Usage,
     started: Instant,
 ) -> RunOutcome {
-    // 失败/超时等非正常结束 → 记录执行错误情报，供后续模型/用户排查。
+    // 失败/超时/取消/预算耗尽等非正常结束 → 记录执行错误情报；paused 属正常暂停不报错误级。
     if let Some(error) = &error {
         let summary: String = error.chars().take(600).collect();
+        let (code, level) = match status {
+            "failed" => ("run.failed", "error"),
+            "cancelled" => ("run.cancelled", "warn"),
+            "paused" => ("run.paused", "info"),
+            "budget_exhausted" => ("run.budget_exhausted", "warn"),
+            _ => ("run.finished_with_error", "warn"),
+        };
         publish(
             spec,
             Channel::System,
             "notice",
             "run_manager",
             json!({
-                "code": "run.failed",
+                "code": code,
                 "text": format!("运行结束（{status}）：{summary}"),
-                "level": "error",
+                "level": level,
             }),
         );
         board_event(
@@ -73,29 +80,51 @@ pub(super) async fn finalize(
     if status == "completed" && spec.subagent_id.is_none() {
         extract_memory(spec, turns).await;
     }
+    let mut final_status = status;
+    let mut final_error = error.clone();
     if let Err(store_error) = spec
         .store
         .set_run_status(&spec.run_id, status, error.as_deref())
         .await
     {
-        tracing::warn!(%store_error, "更新运行状态失败");
+        // 状态落库失败不能照旧报成功：如实发错误事件，让客户端可恢复（避免 DB 仍 running 却收到 done）。
+        tracing::error!(%store_error, "更新运行状态失败");
+        final_status = "failed";
+        final_error = Some(format!(
+            "运行状态落库失败：{}",
+            wc_core::redact::scrub_secrets(&store_error.to_string())
+        ));
+        publish(
+            spec,
+            Channel::System,
+            "error",
+            "run_manager",
+            json!({
+                "code": "run_status_persist_failed",
+                "text": final_error.clone().unwrap_or_default(),
+                "level": "error",
+            }),
+        );
     }
-    emit_run_state(spec, Some("running"), status, error.as_deref());
+    emit_run_state(spec, Some("running"), final_status, final_error.as_deref());
+    // 落库确定性完成报告并发布 system.report（在 system.done 之前，客户端消费到 done 时报告已可见）。
+    emit_run_report(spec, final_status, final_error.as_deref(), turns, usage, started).await;
     publish(
         spec,
         Channel::System,
         "done",
         "run_manager",
         json!({
-            "outcome": status,
+            "outcome": final_status,
             "turns": turns,
             "duration_ms": started.elapsed().as_millis() as u64,
             "usage": {
                 "input": usage.input,
                 "output": usage.output,
                 "cache_read": usage.cache_read,
+                "cache_creation": usage.cache_creation,
             },
-            "error": error.as_deref().map(wc_core::redact::scrub_secrets),
+            "error": final_error.as_deref().map(wc_core::redact::scrub_secrets),
         }),
     );
     // 让「运行结束」与「通道事件已落库」对调用方一致：否则紧随其后的查询会漏掉最后几条。
@@ -103,8 +132,8 @@ pub(super) async fn finalize(
         tracing::warn!(%error, "通道刷新失败（事件可能未落库）");
     }
     RunOutcome {
-        status,
-        error,
+        status: final_status,
+        error: final_error,
         turns,
         tokens: usage.total(),
     }

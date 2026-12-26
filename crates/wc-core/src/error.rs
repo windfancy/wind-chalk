@@ -48,6 +48,7 @@ pub enum ErrorCode {
     ProviderTimeout,
     ProviderRateLimited,
     ProviderBadStream,
+    OutputTruncated,
     ContextOverflow,
     JsonInvalid,
     JsonRepairFailed,
@@ -63,10 +64,8 @@ pub enum ErrorCode {
     // 运行
     BudgetExhausted,
     LoopPaused,
-    EvalLoopExhausted,
     RunInterrupted,
     Cancelled,
-    GoalUnverifiable,
     RoleCallFailed,
     // 其他
     Internal,
@@ -110,6 +109,7 @@ impl ErrorCode {
             Self::ProviderTimeout => "E_PROVIDER_TIMEOUT",
             Self::ProviderRateLimited => "E_PROVIDER_RATE_LIMITED",
             Self::ProviderBadStream => "E_PROVIDER_BAD_STREAM",
+            Self::OutputTruncated => "E_OUTPUT_TRUNCATED",
             Self::ContextOverflow => "E_CONTEXT_OVERFLOW",
             Self::JsonInvalid => "E_JSON_INVALID",
             Self::JsonRepairFailed => "E_JSON_REPAIR_FAILED",
@@ -123,10 +123,8 @@ impl ErrorCode {
             Self::ProjectUntrusted => "E_PROJECT_UNTRUSTED",
             Self::BudgetExhausted => "E_BUDGET_EXHAUSTED",
             Self::LoopPaused => "E_LOOP_PAUSED",
-            Self::EvalLoopExhausted => "E_EVAL_LOOP_EXHAUSTED",
             Self::RunInterrupted => "E_RUN_INTERRUPTED",
             Self::Cancelled => "E_CANCELLED",
-            Self::GoalUnverifiable => "E_GOAL_UNVERIFIABLE",
             Self::RoleCallFailed => "E_ROLE_CALL_FAILED",
             Self::Internal => "E_INTERNAL",
         }
@@ -143,20 +141,44 @@ impl ErrorCode {
             | Self::ScopeViolation
             | Self::ProjectUntrusted
             | Self::ToolDenied => 403,
-            Self::NotFound => 404,
+            Self::NotFound | Self::ToolNotFound => 404,
             Self::Conflict
             | Self::ActiveRun
             | Self::SetupDone
             | Self::ApprovalStale
-            | Self::ApprovalTimeout => 409,
+            | Self::ApprovalTimeout
+            | Self::BudgetExhausted
+            | Self::LoopPaused
+            | Self::RunInterrupted
+            | Self::Cancelled => 409,
             Self::BodyTooLarge => 413,
-            Self::RateLimited | Self::SseLimit => 429,
-            Self::ProviderAllFailed
-            | Self::ProviderTimeout
-            | Self::ProviderRateLimited
-            | Self::RoleCallFailed => 503,
-            Self::Locked | Self::MigrationFailed | Self::DbNewer | Self::KeyMismatch => 500,
-            _ => 400,
+            Self::RateLimited | Self::SseLimit | Self::ProviderRateLimited => 429,
+            Self::ProviderError
+            | Self::ProviderAllFailed
+            | Self::ProviderBadStream
+            | Self::ContextOverflow
+            | Self::RoleCallFailed => 502,
+            Self::ProviderTimeout | Self::ToolTimeout => 504,
+            Self::Locked
+            | Self::DbNewer
+            | Self::MigrationFailed
+            | Self::KeyMismatch
+            | Self::HomeNotWritable
+            | Self::Internal => 500,
+            Self::Validation
+            | Self::BadJson
+            | Self::LimitExceeded
+            | Self::RoleProfileMissing
+            | Self::ProfileDisabled
+            | Self::CapUnsupported
+            | Self::UnknownSetting
+            | Self::SettingRange
+            | Self::WindowTooSmall
+            | Self::ConfigLegacyKey
+            | Self::JsonInvalid
+            | Self::JsonRepairFailed
+            | Self::ToolArgs
+            | Self::OutputTruncated => 400,
         }
     }
 }
@@ -200,6 +222,7 @@ impl std::str::FromStr for ErrorCode {
             "E_PROVIDER_TIMEOUT" => Self::ProviderTimeout,
             "E_PROVIDER_RATE_LIMITED" => Self::ProviderRateLimited,
             "E_PROVIDER_BAD_STREAM" => Self::ProviderBadStream,
+            "E_OUTPUT_TRUNCATED" => Self::OutputTruncated,
             "E_CONTEXT_OVERFLOW" => Self::ContextOverflow,
             "E_JSON_INVALID" => Self::JsonInvalid,
             "E_JSON_REPAIR_FAILED" => Self::JsonRepairFailed,
@@ -213,10 +236,8 @@ impl std::str::FromStr for ErrorCode {
             "E_PROJECT_UNTRUSTED" => Self::ProjectUntrusted,
             "E_BUDGET_EXHAUSTED" => Self::BudgetExhausted,
             "E_LOOP_PAUSED" => Self::LoopPaused,
-            "E_EVAL_LOOP_EXHAUSTED" => Self::EvalLoopExhausted,
             "E_RUN_INTERRUPTED" => Self::RunInterrupted,
             "E_CANCELLED" => Self::Cancelled,
-            "E_GOAL_UNVERIFIABLE" => Self::GoalUnverifiable,
             "E_ROLE_CALL_FAILED" => Self::RoleCallFailed,
             "E_INTERNAL" => Self::Internal,
             _ => return Err(format!("未知错误码: {text}")),

@@ -40,24 +40,35 @@ fn build_client_hello(host: &str) -> Result<Vec<u8>, String> {
     if host_bytes.is_empty() || host_bytes.len() > 255 {
         return Err("SNI 主机名非法".into());
     }
-    let mut sni = Vec::new();
-    sni.extend_from_slice(&[0x00]); // host_name
-    sni.extend_from_slice(&u16_be(host_bytes.len() as u16));
-    sni.extend_from_slice(host_bytes);
-    let mut sni_ext = Vec::new();
-    sni_ext.extend_from_slice(&u16_be(sni.len() as u16));
-    sni_ext.extend_from_slice(&sni);
-
     let mut extensions = Vec::new();
-    extensions.extend_from_slice(&u16_be(0x0000)); // server_name
-    extensions.extend_from_slice(&u16_be(sni_ext.len() as u16));
-    extensions.extend_from_slice(&sni_ext);
-    // supported_versions: TLS 1.3 + TLS 1.2
-    extensions.extend_from_slice(&u16_be(0x002b));
-    extensions.extend_from_slice(&u16_be(3));
-    extensions.push(2);
-    extensions.extend_from_slice(&u16_be(0x0304));
-    extensions.extend_from_slice(&u16_be(0x0303));
+    // SNI：RFC 6066 只允许域名（IP 字面量不发 SNI，部分服务端收到 IP SNI 会直接 unrecognized_name alert）。
+    if host.parse::<std::net::IpAddr>().is_err() {
+        let mut sni = Vec::new();
+        sni.extend_from_slice(&[0x00]); // host_name
+        sni.extend_from_slice(&u16_be(host_bytes.len() as u16));
+        sni.extend_from_slice(host_bytes);
+        let mut sni_ext = Vec::new();
+        sni_ext.extend_from_slice(&u16_be(sni.len() as u16));
+        sni_ext.extend_from_slice(&sni);
+        extensions.extend_from_slice(&u16_be(0x0000)); // server_name
+        extensions.extend_from_slice(&u16_be(sni_ext.len() as u16));
+        extensions.extend_from_slice(&sni_ext);
+    }
+    // supported_groups（0x000a）：ECDHE 套件必需，缺它部分服务端（OpenSSL/nginx）直接 handshake_failure。
+    // 仅声明 TLS 1.2（不发 supported_versions / key_share）：TLS 1.3 的 Certificate 在加密握手中，
+    // 本探针无法解密，必须让服务端回退 TLS 1.2 明文证书。
+    let groups: [u16; 3] = [0x001d, 0x0017, 0x0018]; // x25519, secp256r1, secp384r1
+    extensions.extend_from_slice(&u16_be(0x000a));
+    extensions.extend_from_slice(&u16_be((groups.len() * 2 + 2) as u16));
+    extensions.extend_from_slice(&u16_be((groups.len() * 2) as u16));
+    for group in groups {
+        extensions.extend_from_slice(&u16_be(group));
+    }
+    // ec_point_formats（0x000b）：uncompressed
+    extensions.extend_from_slice(&u16_be(0x000b));
+    extensions.extend_from_slice(&u16_be(2));
+    extensions.push(1);
+    extensions.push(0);
     // signature_algorithms
     let sigs: [u16; 6] = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501];
     let mut sig_bytes = Vec::new();
@@ -69,12 +80,30 @@ fn build_client_hello(host: &str) -> Result<Vec<u8>, String> {
     extensions.extend_from_slice(&u16_be(sig_bytes.len() as u16));
     extensions.extend_from_slice(&sig_bytes);
 
+    // 伪随机 ClientHello random（非零；时间 + 主机字节混合即可，探针不依赖它做密钥交换）。
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        ^ host_bytes
+            .iter()
+            .fold(0u64, |acc, byte| acc.rotate_left(5) ^ u64::from(*byte));
+    let mut random = [0u8; 32];
+    let mut state = seed | 1;
+    for slot in &mut random {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *slot = (state & 0xFF) as u8;
+    }
+
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]); // legacy_version TLS 1.2
-    body.extend_from_slice(&[0x00; 32]); // random
+    body.extend_from_slice(&random);
     body.push(0x00); // session_id len
+    // 仅 TLS 1.2 ECDHE/DHE 套件（不含 0x1301-0x1303，避免服务端误选 TLS 1.3）。
     let ciphers: [u16; 8] = [
-        0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0x009e,
+        0xc02b, 0xc02c, 0xc02f, 0xc030, 0xcca8, 0xcca9, 0x009e, 0x009c,
     ];
     body.extend_from_slice(&u16_be((ciphers.len() * 2) as u16));
     for cipher in ciphers {
@@ -92,10 +121,35 @@ fn build_client_hello(host: &str) -> Result<Vec<u8>, String> {
 
     let mut record = Vec::new();
     record.push(0x16); // Handshake
-    record.extend_from_slice(&[0x03, 0x01]);
+    record.extend_from_slice(&[0x03, 0x03]);
     record.extend_from_slice(&u16_be(handshake.len() as u16));
     record.extend_from_slice(&handshake);
     Ok(record)
+}
+
+/// TLS alert description 名称（RFC 5246 / 8446 常见项）。
+fn alert_name(description: u8) -> &'static str {
+    match description {
+        0 => "close_notify",
+        10 => "unexpected_message",
+        20 => "bad_record_mac",
+        22 => "record_overflow",
+        40 => "handshake_failure",
+        42 => "bad_certificate",
+        43 => "unsupported_certificate",
+        47 => "illegal_parameter",
+        50 => "decode_error",
+        51 => "decrypt_error",
+        70 => "protocol_version",
+        71 => "insufficient_security",
+        80 => "internal_error",
+        86 => "inappropriate_fallback",
+        109 => "missing_extension",
+        112 => "unrecognized_name",
+        116 => "certificate_required",
+        120 => "no_application_protocol",
+        _ => "unknown_alert",
+    }
 }
 
 fn tlv(data: &[u8], offset: usize) -> Result<(u8, &[u8], usize), String> {
@@ -204,9 +258,13 @@ fn parse_san(content: &[u8]) -> Vec<String> {
         .into_iter()
         .filter_map(|(tag, value)| match tag {
             0x82 => Some(String::from_utf8_lossy(value).to_string()), // dNSName
-            0x87 if value.len() == 4 => {
-                Some(value.iter().map(|b| b.to_string()).collect::<Vec<_>>().join("."))
-            }
+            0x87 if value.len() == 4 => Some(
+                value
+                    .iter()
+                    .map(|b| b.to_string())
+                    .collect::<Vec<_>>()
+                    .join("."),
+            ),
             0x87 if value.len() == 16 => Some(
                 value
                     .chunks(2)
@@ -229,7 +287,10 @@ pub fn parse_certificate(der: &[u8]) -> Result<CertInfo, String> {
     if fields.get(idx).is_some_and(|(tag, _)| *tag == 0xA0) {
         idx += 1;
     }
-    let serial = fields.get(idx).map(|(_, v)| hex::encode(v)).unwrap_or_default();
+    let serial = fields
+        .get(idx)
+        .map(|(_, v)| hex::encode(v))
+        .unwrap_or_default();
     idx += 1;
     let signature_algorithm = fields
         .get(idx)
@@ -332,6 +393,13 @@ pub async fn fetch_chain(
             }
         }
         let content_type = header[0];
+        if !matches!(content_type, 0x14..=0x17) {
+            let shown = char::from(header[0]);
+            return Err(format!(
+                "对端响应不是 TLS 记录（首字节 0x{:02x} '{}'，可能是明文 HTTP 或其他服务）；请确认端口或改用 http_fetch http://",
+                header[0], shown
+            ));
+        }
         let length = u16::from_be_bytes([header[3], header[4]]) as usize;
         if length > 256 * 1024 {
             return Err("TLS 记录过大".into());
@@ -340,7 +408,7 @@ pub async fn fetch_chain(
         tokio::select! {
             _ = cancel.cancelled() => return Err("TLS 探测已取消".into()),
             result = tokio::time::timeout(remaining, stream.read_exact(&mut payload)) => {
-                result.map_err(|_| "TLS 读取超时".to_string())?
+                result.map_err(|_| "TLS 读取超时（对端未返回完整记录；若服务端仅支持 TLS 1.3/要求客户端证书，证书在加密握手中无法读取）".to_string())?
                     .map_err(|_| "TLS 记录截断".to_string())?;
             }
         }
@@ -350,7 +418,8 @@ pub async fn fetch_chain(
             if body.len() < 3 {
                 return Err("Certificate 报文截断".into());
             }
-            let list_len = ((body[0] as usize) << 16) | ((body[1] as usize) << 8) | body[2] as usize;
+            let list_len =
+                ((body[0] as usize) << 16) | ((body[1] as usize) << 8) | body[2] as usize;
             let mut offset = 3;
             let end = body.len().min(3 + list_len);
             while offset + 3 <= end {
@@ -369,7 +438,19 @@ pub async fn fetch_chain(
             break;
         }
         if content_type == 0x15 {
-            return Err("TLS 握手被对端拒绝（alert）".into());
+            let level = payload.first().copied().unwrap_or(0);
+            let description = payload.get(1).copied().unwrap_or(0);
+            let hint = match description {
+                40 => "；可能是协议版本/套件/扩展不匹配，或该端口不是 TLS 服务",
+                70 => "；服务端不支持 TLS 1.2（可能仅支持 TLS 1.3/更旧协议）",
+                112 => "；SNI 被拒（证书/域名配置不匹配）",
+                116 => "；服务端要求客户端证书（mTLS）",
+                _ => "",
+            };
+            return Err(format!(
+                "TLS 握手被对端拒绝（alert level={level} description={description} {}）{hint}",
+                alert_name(description)
+            ));
         }
     }
     if certs.is_empty() {
@@ -388,6 +469,23 @@ mod tests {
         assert_eq!(hello[0], 0x16);
         assert_eq!(&hello[5..6], &[0x01]);
         assert!(hello.windows(11).any(|w| w == b"example.com"));
+        // supported_groups 扩展存在
+        assert!(hello.windows(2).any(|w| w == [0x00, 0x0a]));
+        // 不提供 TLS 1.3 版本协商
+        assert!(!hello.windows(2).any(|w| w == [0x03, 0x04]));
+    }
+
+    #[test]
+    fn client_hello_omits_sni_for_ip_literal_and_maps_alerts() {
+        let hello = build_client_hello("192.168.1.16").unwrap();
+        assert!(
+            !hello.windows(11).any(|w| w == b"192.168.1.16"),
+            "IP 字面量不应写入 SNI"
+        );
+        assert!(hello.windows(2).any(|w| w == [0x00, 0x0a]), "supported_groups");
+        assert_eq!(alert_name(40), "handshake_failure");
+        assert_eq!(alert_name(112), "unrecognized_name");
+        assert_eq!(alert_name(70), "protocol_version");
     }
 
     #[test]

@@ -10,7 +10,7 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 
 use wc_core::ErrorCode;
 
@@ -47,6 +47,12 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/sessions/{id}/messages",
             get(api::session_messages).post(api::post_message),
         )
+        .route("/api/sessions/{id}/archive", post(api::archive_session))
+        .route("/api/sessions/{id}/unarchive", post(api::unarchive_session))
+        .route(
+            "/api/sessions/{id}/workspace",
+            put(api::set_session_workspace),
+        )
         .route(
             "/api/sessions/{id}/scope",
             get(api::get_session_scope)
@@ -54,6 +60,7 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .delete(api::delete_session_scope),
         )
         .route("/api/approvals/history", get(api::list_approval_history))
+        .route("/api/approvals/approver", get(api::get_approver_status))
         .route("/api/sessions/{id}/cancel", post(api::cancel_session))
         .route("/api/sessions/{id}/steer", post(api::steer_session))
         .route("/api/sessions/{id}/followup", post(api::followup_session))
@@ -74,6 +81,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/model-profiles/{id}",
             patch(api::update_profile).delete(api::delete_profile),
+        )
+        .route(
+            "/api/model-profiles/{id}/cascade",
+            delete(api::delete_profile_cascade),
         )
         .route("/api/model-profiles/{id}/test", post(api::test_profile))
         .route(
@@ -136,6 +147,47 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/sessions/{id}/plan", get(crate::m3::session_plan))
         .route(
+            "/api/evidence/{id}/model-verify",
+            post(api::verify_evidence_with_model),
+        )
+        .route(
+            "/api/findings/{id}/model-review",
+            post(api::review_finding_with_model),
+        )
+        .route(
+            "/api/sessions/{id}/exploration",
+            get(crate::m3::session_exploration),
+        )
+        .route(
+            "/api/assets",
+            get(api::list_assets).post(api::create_asset),
+        )
+        .route(
+            "/api/assets/{id}",
+            patch(api::update_asset).delete(api::delete_asset),
+        )
+        .route("/api/assets/{id}/facts", post(api::add_asset_fact))
+        .route(
+            "/api/assets/{id}/facts/{fact_id}",
+            delete(api::delete_asset_fact),
+        )
+        .route(
+            "/api/asset-groups",
+            get(api::list_asset_groups).post(api::create_asset_group),
+        )
+        .route(
+            "/api/asset-groups/{id}",
+            patch(api::update_asset_group).delete(api::delete_asset_group),
+        )
+        .route(
+            "/api/asset-groups/{id}/members",
+            put(api::set_asset_group_members),
+        )
+        .route(
+            "/api/sessions/{id}/asset-groups",
+            get(api::get_session_asset_groups).put(api::set_session_asset_groups),
+        )
+        .route(
             "/api/sessions/{id}/evidence",
             get(crate::m3::session_evidence),
         )
@@ -144,6 +196,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(crate::m3::session_compactions),
         )
         .route("/api/sessions/{id}/export", post(crate::m3::export_session))
+        .route(
+            "/api/sessions/{id}/report",
+            post(crate::report_api::regenerate_session_report),
+        )
+        .route("/api/asset-graph", get(crate::asset_graph::asset_graph))
         .route("/api/evidence/{id}/raw", get(crate::m3::evidence_raw))
         .route("/api/runs/{id}/replay", get(crate::m3::run_replay))
         .route("/api/exports/{name}", get(crate::m3::download_export))
@@ -168,14 +225,34 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/memory/{id}/reject", post(api::reject_memory))
         .route("/api/memory/{id}/move", post(api::move_memory))
         .route("/api/skills", get(api::list_skills).post(api::save_skill))
-        .route("/api/skills/{name}", delete(api::delete_skill))
+        .route(
+            "/api/skills/{name}",
+            get(api::get_skill)
+                .put(api::update_skill)
+                .delete(api::delete_skill),
+        )
+        .route("/api/skills/{name}/enabled", put(api::set_skill_enabled))
         .route(
             "/api/prompt-templates",
             get(api::list_prompt_templates).post(api::save_prompt_template),
         )
         .route(
             "/api/prompt-templates/{name}",
-            delete(api::delete_prompt_template),
+            get(api::get_prompt_template)
+                .put(api::update_prompt_template)
+                .delete(api::delete_prompt_template),
+        )
+        .route(
+            "/api/prompt-templates/{name}/enabled",
+            put(api::set_prompt_template_enabled),
+        )
+        .route(
+            "/api/workspaces",
+            get(api::list_workspaces).post(api::create_workspace),
+        )
+        .route(
+            "/api/workspaces/{id}",
+            patch(api::update_workspace).delete(api::delete_workspace),
         )
         .route("/api/logs", get(api::tail_logs))
         .route("/api/sessions/{id}/board", get(api::get_board))

@@ -28,7 +28,7 @@ pub const MIN_COMPACT_PERCENT: u64 = 1;
 /// 可配置上限（100 意味着永远不压；wind-pi 也是 95）。
 pub const MAX_COMPACT_PERCENT: u64 = 95;
 /// 保留最近尾部 token 数默认值。
-pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
+pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 6_000;
 /// 硬裁剪阈值百分比默认值。
 pub const DEFAULT_HARD_TRIM_PERCENT: u64 = 95;
 /// 分块上限默认值（大窗口模型也不要一次喂 100k）。
@@ -392,7 +392,7 @@ pub struct CompactionOutcome {
 }
 
 impl CompactionOutcome {
-    fn skipped(
+    pub(crate) fn skipped(
         reason: impl Into<String>,
         threshold: usize,
         tokens_before: usize,
@@ -653,7 +653,7 @@ async fn summarize_with_contract(
         .complete_json_messages::<ContractSummary>(
             wc_core::roles::Role::Compactor,
             messages,
-            Some(2048),
+            Some(4096),
             skip,
         )
         .await?;
@@ -664,6 +664,7 @@ async fn summarize_with_contract(
         is_local: meta.is_local,
         usage: meta.usage,
         fallbacks: meta.fallbacks.clone(),
+        pricing: None,
     });
     if !summary.has_all_sections() {
         return Ok(None);
@@ -677,11 +678,15 @@ fn total_usage(stats: &[CallStats]) -> Usage {
         usage.input += stat.usage.input;
         usage.output += stat.usage.output;
         usage.cache_read += stat.usage.cache_read;
+        usage.cache_creation += stat.usage.cache_creation;
     }
     usage
 }
 
 /// 找到一个切分点：尾部保留 `keep` token 以内、且至少留最后 2 条消息。
+///
+/// 切点按「完整工具轮组（assistant tool_calls + 其全部 tool 结果）」对齐：
+/// 绝不把 assistant(tool_calls) 与它的 tool 结果拆到两侧，避免留下孤儿 tool 消息。
 fn split_point(messages: &[ChatMessage], keep: usize) -> usize {
     let mut total = 0usize;
     let mut index = messages.len();
@@ -693,8 +698,27 @@ fn split_point(messages: &[ChatMessage], keep: usize) -> usize {
         total += tokens;
         index -= 1;
     }
-    // 至少留下最后一条在尾部
-    index.min(messages.len().saturating_sub(1))
+    // 对齐工具轮组：切点不能落在 tool 结果中间
+    if index < messages.len() {
+        while index > 0 && messages[index].role == ChatRole::Tool {
+            index -= 1;
+        }
+        // 如果切点恰在 assistant 的工具调用之后（tool 结果在尾部），把该 assistant 一起带进尾部
+        if index > 0
+            && messages[index - 1].role == ChatRole::Assistant
+            && !messages[index - 1].tool_calls.is_empty()
+        {
+            index -= 1;
+        }
+    }
+    // 至少留下最后一条在尾部；若因此把工具轮组拆开，则把完整组留在尾部
+    if index >= messages.len() {
+        index = messages.len().saturating_sub(1);
+        while index > 0 && messages[index].role == ChatRole::Tool {
+            index -= 1;
+        }
+    }
+    index
 }
 
 /// 按 token 预算把消息切成块（块内保持原顺序）。
@@ -705,7 +729,9 @@ fn split_chunks(messages: &[ChatMessage], budget: usize) -> Vec<Vec<ChatMessage>
     let mut current_tokens = 0usize;
     for message in messages {
         let tokens = estimate_message_tokens(message);
-        if !current.is_empty() && current_tokens + tokens > budget {
+        // 工具轮组不拆块：tool 结果（以及紧跟的 assistant tool_calls）不触发换块。
+        let in_tool_group = message.role == ChatRole::Tool;
+        if !current.is_empty() && current_tokens + tokens > budget && !in_tool_group {
             chunks.push(std::mem::take(&mut current));
             current_tokens = 0;
         }
@@ -718,18 +744,51 @@ fn split_chunks(messages: &[ChatMessage], budget: usize) -> Vec<Vec<ChatMessage>
     chunks
 }
 
+/// 压缩摘要输入单条消息正文上限（字符）。
+const RENDER_MESSAGE_MAX_CHARS: usize = 2_000;
+/// 压缩摘要输入总字符上限（避免一次分块喂给 compactor 过多内容）。
+const RENDER_TRANSCRIPT_MAX_CHARS: usize = 80_000;
+
 fn render_transcript(messages: &[ChatMessage]) -> String {
     let mut out = String::new();
     for message in messages {
+        if out.chars().count() >= RENDER_TRANSCRIPT_MAX_CHARS {
+            out.push_str("\n…（压缩输入已截断）\n");
+            break;
+        }
         let role = match message.role {
             ChatRole::System => "system",
             ChatRole::User => "user",
             ChatRole::Assistant => "assistant",
             ChatRole::Tool => "tool",
         };
-        out.push_str(&format!("[{role}] {}\n", message.content));
+        let content: String = message
+            .content
+            .chars()
+            .take(RENDER_MESSAGE_MAX_CHARS)
+            .collect();
+        let line = format!("[{role}] {content}\n");
+        let budget = RENDER_TRANSCRIPT_MAX_CHARS.saturating_sub(out.chars().count());
+        let piece: String = line.chars().take(budget).collect();
+        out.push_str(&piece);
+        if piece.chars().count() < line.chars().count() {
+            out.push_str("\n…（压缩输入已截断）\n");
+            break;
+        }
         for call in &message.tool_calls {
-            out.push_str(&format!("  -> {}({})\n", call.name, call.arguments));
+            let args: String = call
+                .arguments
+                .chars()
+                .take(RENDER_MESSAGE_MAX_CHARS)
+                .collect();
+            let line = format!("  -> {}({args})\n", call.name);
+            let budget = RENDER_TRANSCRIPT_MAX_CHARS.saturating_sub(out.chars().count());
+            let piece: String = line.chars().take(budget).collect();
+            out.push_str(&piece);
+            if piece.chars().count() < line.chars().count() {
+                out.push_str("\n…（压缩输入已截断）\n");
+                return out;
+            }
         }
     }
     out
@@ -761,21 +820,17 @@ pub fn context_pressure(context_window: usize, tokens: usize) -> u64 {
 
 // ---------------------------------------------------------------- 视图
 
-/// 管理器种类（三个管理器各自持有自己的上下文视图）。
+/// 管理器种类（当前仅执行管理器持有上下文视图）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagerKind {
-    Plan,
     Execution,
-    Evaluation,
 }
 
 impl ManagerKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Plan => "plan",
             Self::Execution => "execution",
-            Self::Evaluation => "eval",
         }
     }
 }
@@ -855,10 +910,11 @@ pub fn empty_summary() -> BTreeMap<&'static str, String> {
         .collect()
 }
 
-/// 发给模型前折叠较早的大工具输出（原文仍完整保存在会话记录与证据里）。
+/// 折叠较早的大工具输出（仅在 `compact_now` 压缩边界调用一次）。
 ///
-/// 只保留最近 `keep_recent` 条工具输出的原文；超过 `min_chars` 的旧输出替换为占位符，
-/// 避免长工具输出反复随每轮请求重发、吃光上下文（对标 wind-pi 的旧工具输出折叠）。
+/// 逐轮滑动折叠会让每个请求的前缀在「倒数第 3 条工具输出」处漂移（原文→占位符），
+/// 上游前缀缓存只能命中漂移点之前，后两轮工具输出每轮都按未命中重算，拉低缓存命中率。
+/// 因此日常请求不调用本函数，只在上下文压缩（前缀本就会重写）时一次性折叠旧输出。
 pub fn fold_old_tool_results(
     messages: &[ChatMessage],
     keep_recent: usize,

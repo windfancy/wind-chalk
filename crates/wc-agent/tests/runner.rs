@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use wc_agent::{
     AgentError, AgentStore, DeltaBus, DeltaKind, EvidenceRef, MessageRecord, QuestionHandler,
-    QuestionRequest, QueuedInputRecord, RunManager, RunSpec, SaveCompaction, SaveEvaluation,
-    SaveEvidence, SavePlan, SavedPlan, SavedPlanNode, ToolCallRecord, UsageEntry, execute,
+    QuestionRequest, QueuedInputRecord, RunManager, RunSpec, SaveCompaction, SaveEvidence,
+    SavePlan, SavedPlan, SavedPlanNode, ToolCallStart, UsageEntry, execute,
 };
 use wc_channel::{ChannelBus, ChannelError, ChannelStore, ChannelWriter};
 use wc_core::{Channel, ChannelFilter, ChannelMessage, NewChannelMessage};
@@ -130,12 +130,19 @@ impl ChannelStore for MemoryChannelStore {
 #[derive(Default)]
 struct MemoryAgentStore {
     messages: Mutex<Vec<MessageRecord>>,
-    tool_calls: Mutex<Vec<ToolCallRecord>>,
+    tool_calls: Mutex<Vec<RecordedToolCall>>,
     queued: Mutex<VecDeque<QueuedInputRecord>>,
     statuses: Mutex<Vec<(String, String, Option<String>)>>,
     usage: Mutex<(i64, i64)>,
     usage_entries: Mutex<Vec<UsageEntry>>,
     m3: Mutex<M3State>,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedToolCall {
+    id: String,
+    tool_name: String,
+    status: String,
 }
 
 impl MemoryAgentStore {
@@ -246,8 +253,141 @@ impl AgentStore for MemoryAgentStore {
         Ok(())
     }
 
-    async fn record_tool_call(&self, record: ToolCallRecord) -> Result<(), AgentError> {
-        self.tool_calls.lock().unwrap().push(record);
+    async fn record_approval_decision(
+        &self,
+        _record: wc_agent::ApprovalDecisionRecord,
+    ) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    async fn append_queued_message(
+        &self,
+        session_id: &str,
+        run_id: Option<&str>,
+        role: &str,
+        content_json: &str,
+        queued_ids: &[i64],
+    ) -> Result<MessageRecord, AgentError> {
+        {
+            let mut queued = self.queued.lock().unwrap();
+            queued.retain(|item| !queued_ids.contains(&item.id));
+        }
+        self.append_message(session_id, run_id, role, content_json, None, None, None)
+            .await
+    }
+
+    async fn begin_tool_call(&self, start: ToolCallStart) -> Result<String, AgentError> {
+        let mut guard = self.tool_calls.lock().unwrap();
+        let id = format!("tc_{}", guard.len() + 1);
+        guard.push(RecordedToolCall {
+            id: id.clone(),
+            tool_name: start.tool_name,
+            status: "running".to_string(),
+        });
+        Ok(id)
+    }
+
+    async fn finish_tool_call(
+        &self,
+        record_id: &str,
+        status: &str,
+        _duration_ms: Option<i64>,
+        _approval_id: Option<&str>,
+        _evidence_id: Option<&str>,
+    ) -> Result<(), AgentError> {
+        if let Some(record) = self
+            .tool_calls
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|record| record.id == record_id)
+        {
+            record.status = status.to_string();
+        }
+        Ok(())
+    }
+
+    async fn session_in_tree(
+        &self,
+        root_session_id: &str,
+        candidate_session_id: &str,
+    ) -> Result<bool, AgentError> {
+        Ok(root_session_id == candidate_session_id)
+    }
+
+    async fn session_spent_tokens(&self, _session_id: &str) -> Result<i64, AgentError> {
+        Ok(0)
+    }
+
+    async fn evidence_content(&self, _evidence_id: &str) -> Result<Option<String>, AgentError> {
+        Ok(None)
+    }
+
+    async fn board_list_tasks(
+        &self,
+        _session_id: &str,
+    ) -> Result<Vec<wc_agent::board::BoardTask>, AgentError> {
+        Ok(Vec::new())
+    }
+
+    async fn board_create_task(
+        &self,
+        _task: wc_agent::board::NewBoardTask,
+    ) -> Result<Option<wc_agent::board::BoardTask>, AgentError> {
+        Ok(None)
+    }
+
+    async fn board_update_task(
+        &self,
+        _id: &str,
+        _patch: wc_agent::board::BoardTaskPatch,
+    ) -> Result<Option<wc_agent::board::BoardTask>, AgentError> {
+        Ok(None)
+    }
+
+    async fn board_list_findings(
+        &self,
+        _session_id: &str,
+    ) -> Result<Vec<wc_agent::board::BoardFinding>, AgentError> {
+        Ok(Vec::new())
+    }
+
+    async fn board_list_facts(
+        &self,
+        _session_id: &str,
+    ) -> Result<Vec<wc_agent::board::ExplorationFact>, AgentError> {
+        Ok(Vec::new())
+    }
+
+    async fn board_add_finding(
+        &self,
+        _finding: wc_agent::board::NewBoardFinding,
+    ) -> Result<Option<wc_agent::board::BoardFinding>, AgentError> {
+        Ok(None)
+    }
+
+    async fn board_sync_plan_task(
+        &self,
+        _session_id: &str,
+        _run_id: Option<&str>,
+        _node_key: &str,
+        _title: &str,
+        _description: Option<&str>,
+        _status: &str,
+        _owner: Option<&str>,
+        _position: i64,
+    ) -> Result<Option<wc_agent::board::BoardTask>, AgentError> {
+        Ok(None)
+    }
+
+    async fn board_set_task_status_by_node(
+        &self,
+        _session_id: &str,
+        _node_key: &str,
+        _status: &str,
+        _result_summary: Option<&str>,
+        _review_note: Option<&str>,
+    ) -> Result<(), AgentError> {
         Ok(())
     }
 
@@ -302,7 +442,6 @@ impl AgentStore for MemoryAgentStore {
         plan_id: &str,
         node_key: &str,
         status: &str,
-        verdict_json: Option<&str>,
         attempts: Option<i64>,
     ) -> Result<(), AgentError> {
         let mut guard = self.m3.lock().unwrap();
@@ -311,9 +450,6 @@ impl AgentStore for MemoryAgentStore {
             .entry((plan_id.to_string(), node_key.to_string()))
             .or_insert_with(|| (status.to_string(), None, 0));
         entry.0 = status.to_string();
-        if let Some(verdict) = verdict_json {
-            entry.1 = Some(verdict.to_string());
-        }
         if let Some(attempts) = attempts {
             entry.2 = attempts;
         }
@@ -332,19 +468,16 @@ impl AgentStore for MemoryAgentStore {
         };
         Ok(Some(SavedPlan {
             id: plan.id.clone(),
+            session_id: plan.session_id.clone(),
             objective: plan.objective.clone(),
             revision: plan.revision,
             status: plan.status.clone(),
             analysis: plan.analysis.clone(),
-            scope_snapshot_json: plan.scope_snapshot_json.clone(),
-            goal_status: plan.goal_status.clone(),
-            loop_count: plan.loop_count,
-            goal_criteria_json: plan.goal_criteria_json.clone(),
             nodes: plan
                 .nodes
                 .iter()
                 .map(|node| {
-                    let (status, _verdict, attempts) = guard
+                    let (status, _ignored, attempts) = guard
                         .node_status
                         .get(&(plan.id.clone(), node.node_key.clone()))
                         .cloned()
@@ -352,14 +485,11 @@ impl AgentStore for MemoryAgentStore {
                     SavedPlanNode {
                         node_key: node.node_key.clone(),
                         title: node.title.clone(),
-                        kind: node.kind.clone(),
                         status,
                         depends_on: node.depends_on.clone(),
                         tool_hint: node.tool_hint.clone(),
-                        acceptance_json: node.acceptance_json.clone(),
                         intent_json: node.intent_json.clone(),
                         asset_ids: node.asset_ids.clone(),
-                        verdict_json: node.verdict_json.clone(),
                         attempts,
                         position: node.position,
                     }
@@ -388,11 +518,6 @@ impl AgentStore for MemoryAgentStore {
         _tool_call_id: &str,
         _evidence_id: &str,
     ) -> Result<(), AgentError> {
-        Ok(())
-    }
-
-    async fn record_evaluation(&self, input: SaveEvaluation) -> Result<(), AgentError> {
-        self.m3.lock().unwrap().evaluations.push(input);
         Ok(())
     }
 
@@ -537,10 +662,28 @@ async fn text_only_run_completes_and_publishes_events() {
     assert_eq!(done.payload["outcome"], "completed");
     assert_eq!(done.payload["turns"], 1);
 
-    // 消息：user（历史）+ assistant
+    // 消息：user（历史）+ assistant 回复 + 完成报告（assistant，kind=run_report）
     let roles = agent_store.roles_and_texts();
     assert_eq!(roles.last().unwrap().0, "assistant");
-    assert_eq!(roles.last().unwrap().1, "hi there");
+    assert!(
+        roles.iter().any(|(_, text)| text == "hi there"),
+        "模型原回复应保留（报告不覆盖它）: {roles:?}"
+    );
+    // 最后一条是完成报告消息：正文是结论，结构化载荷齐全（前端据此渲染报告卡片）
+    let last = agent_store
+        .messages
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("应落一条完成报告消息");
+    let content: serde_json::Value = serde_json::from_str(&last.content_json).unwrap();
+    assert_eq!(content["kind"], "run_report");
+    assert_eq!(content["report"]["outcome"], "completed");
+    assert!(
+        content["text"].as_str().unwrap().contains("运行已完成"),
+        "报告正文应为结论: {content}"
+    );
     assert_eq!(agent_store.last_status().as_deref(), Some("completed"));
 
     // Provider 收到的请求里包含系统提示与历史
@@ -866,18 +1009,21 @@ async fn malformed_tool_arguments_fail_without_panicking() {
 fn run_manager_registers_and_cancels_by_session() {
     let manager = RunManager::new();
     let token = CancellationToken::new();
-    assert!(manager.register("s_1", token.clone()));
+    assert!(manager.register("s_1", "r_1", token.clone()));
     assert!(manager.is_running("s_1"));
     assert!(
-        !manager.register("s_1", CancellationToken::new()),
+        !manager.register("s_1", "r_2", CancellationToken::new()),
         "同一会话只能有一个运行"
     );
+    // 后到的 run 注销不能误删先登记 run 的令牌
+    manager.finish("s_1", "r_2");
+    assert!(manager.is_running("s_1"));
     assert!(manager.cancel("s_1"));
     assert!(token.is_cancelled());
     assert!(!manager.cancel("s_missing"));
-    manager.finish("s_1");
+    manager.finish("s_1", "r_1");
     assert!(!manager.is_running("s_1"));
-    assert!(manager.register("s_1", CancellationToken::new()));
+    assert!(manager.register("s_1", "r_3", CancellationToken::new()));
 }
 
 #[derive(Default)]
@@ -886,7 +1032,6 @@ struct M3State {
     node_status: HashMap<(String, String), (String, Option<String>, i64)>,
     evidence: Vec<(String, String)>,
     evidence_count: u32,
-    evaluations: Vec<SaveEvaluation>,
     compactions: Vec<SaveCompaction>,
     checkpoints: HashMap<String, String>,
     plan_status: HashMap<String, (String, i64)>,
@@ -1770,6 +1915,7 @@ fn m5_profile(name: &str, model: &str) -> wc_core::profile::ModelProfile {
         concurrency: None,
         caps: wc_core::profile::Caps::default(),
         enabled: true,
+        pricing: None,
     }
 }
 
@@ -1840,7 +1986,13 @@ async fn m5_memory_recall_injects_accepted_entries_within_budget() {
 
     let agent_store = MemoryAgentStore::with_messages(vec![("user", "继续修 bug")]);
     let harness = harness(agent_store.clone());
-    let provider = Arc::new(FakeProvider::new("fake-1", vec![FakeReply::text("好的")]));
+    let provider = Arc::new(FakeProvider::new(
+        "fake-1",
+        vec![
+            FakeReply::tool_call("call_1", "memory_search", r#"{"query":"修 bug"}"#),
+            FakeReply::text("好的"),
+        ],
+    ));
     let mut run_spec = spec(&harness.spec_parts, provider.clone());
     run_spec.memory = Some(memory.clone());
     run_spec.memory_recall_tokens = 400;
@@ -1849,13 +2001,26 @@ async fn m5_memory_recall_injects_accepted_entries_within_budget() {
     let outcome = execute(run_spec).await;
     assert_eq!(outcome.status, "completed");
 
-    let system = &provider.calls()[0].messages[0].content;
-    assert!(system.contains("## 记忆"), "应注入记忆块");
-    assert!(system.contains("回答用中文"), "已接受条目应被注入");
-    assert!(system.contains("会话摘要：目标：修登录 bug"), "L1 应被注入");
+    let calls = provider.calls();
+    let system = &calls[0].messages[0].content;
     assert!(
-        !system.contains("还没被接受的候选事实"),
-        "候选不得注入: {system}"
+        calls[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "memory_search"),
+        "应注册 memory_search 工具"
+    );
+    assert!(!system.contains("## 记忆"), "记忆不再常驻 system prompt");
+    let recalled = &calls[1].messages.last().unwrap().content;
+    assert!(recalled.contains("## 记忆"), "应按需返回记忆块");
+    assert!(recalled.contains("回答用中文"), "已接受条目应被召回");
+    assert!(
+        recalled.contains("会话摘要：目标：修登录 bug"),
+        "L1 应被召回"
+    );
+    assert!(
+        !recalled.contains("还没被接受的候选事实"),
+        "候选不得召回: {recalled}"
     );
 
     let notice = harness
@@ -1890,9 +2055,17 @@ async fn m5_memory_recall_is_skipped_when_disabled() {
 
     let outcome = execute(run_spec).await;
     assert_eq!(outcome.status, "completed");
-    let system = &provider.calls()[0].messages[0].content;
+    let calls = provider.calls();
+    let system = &calls[0].messages[0].content;
     assert!(!system.contains("绝不该出现的记忆"));
     assert!(!system.contains("## 记忆"));
+    assert!(
+        !calls[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "memory_search"),
+        "关闭记忆时不应注册 memory_search"
+    );
 }
 
 #[tokio::test]
@@ -1934,19 +2107,21 @@ async fn m5_memory_extraction_writes_candidates_and_summaries() {
         .into_iter()
         .filter(|entry| entry.scope == wc_agent::MemoryScope::LongTerm)
         .collect();
-    assert_eq!(candidates.len(), 2);
+    // 方案 B：L3 只留经验层（experience/convention/habit）；
+    // relation 这类结构化事实归「探索图」，不进长期记忆（计入 skipped）。
+    assert_eq!(candidates.len(), 1);
     assert!(candidates.iter().all(|c| c.status == "candidate"));
     assert!(
         candidates
             .iter()
             .any(|c| c.kind == wc_agent::MemoryKind::Convention)
     );
-    let relation = candidates
-        .iter()
-        .find(|c| c.kind == wc_agent::MemoryKind::Relation)
-        .unwrap();
-    assert_eq!(relation.entity.as_deref(), Some("api"));
-    assert_eq!(relation.relation.as_ref().unwrap().object, "db");
+    assert!(
+        candidates
+            .iter()
+            .all(|c| c.kind != wc_agent::MemoryKind::Relation),
+        "结构化事实不应进长期记忆: {candidates:?}"
+    );
 
     let session_rows = memory.by_kind(wc_agent::MemoryKind::SessionSummary);
     assert_eq!(session_rows.len(), 1);
@@ -1963,7 +2138,8 @@ async fn m5_memory_extraction_writes_candidates_and_summaries() {
         .into_iter()
         .find(|msg| msg.kind == "notice" && msg.payload["code"] == "memory.extracted")
         .expect("应发 memory.extracted");
-    assert_eq!(notice.payload["candidates"], 2);
+    assert_eq!(notice.payload["candidates"], 1);
+    assert_eq!(notice.payload["skipped"], 1);
     assert_eq!(notice.payload["session_updated"], true);
     assert_eq!(notice.payload["daily_updated"], true);
 
@@ -1995,8 +2171,15 @@ async fn m5_memory_extraction_writes_candidates_and_summaries() {
     );
     assert!(!system2.contains("depends-on"), "候选关系也不应被注入");
     assert!(
-        system2.contains("会话摘要：目标：确认包管理器"),
-        "已接受的 L1 摘要应被注入"
+        !system2.contains("会话摘要：目标：确认包管理器"),
+        "记忆不再常驻 system prompt"
+    );
+    assert!(
+        executor2.calls()[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "memory_search"),
+        "应提供 memory_search 按需召回"
     );
     let notice2 = harness2
         .spec_parts
@@ -2006,8 +2189,9 @@ async fn m5_memory_extraction_writes_candidates_and_summaries() {
         .find(|msg| msg.kind == "notice" && msg.payload["code"] == "memory.extracted")
         .expect("应发 memory.extracted");
     assert_eq!(notice2.payload["candidates"], 0);
+    assert_eq!(notice2.payload["skipped"], 1);
     assert_eq!(
-        notice2.payload["duplicates"], 2,
+        notice2.payload["duplicates"], 1,
         "同库重复应计入 duplicates"
     );
     // 摘要合并是幂等的（L1 替换、L2 按行去重）
@@ -2039,15 +2223,31 @@ async fn m5_memory_extraction_respects_edited_candidate_status() {
     accepted_entry.status = "accepted".into();
     let agent_store = MemoryAgentStore::with_messages(vec![("user", "hi")]);
     let harness = harness(agent_store);
-    let provider = Arc::new(FakeProvider::new("fake-1", vec![FakeReply::text("ok")]));
+    let provider = Arc::new(FakeProvider::new(
+        "fake-1",
+        vec![
+            FakeReply::tool_call("call_1", "memory_search", r#"{"query":"事实"}"#),
+            FakeReply::text("ok"),
+        ],
+    ));
     let mut run_spec = spec(&harness.spec_parts, provider.clone());
     run_spec.memory = Some(memory);
     run_spec.memory_extract = false;
     let _ = execute(run_spec).await;
     assert!(
-        provider.calls()[0].messages[0]
+        !provider.calls()[0].messages[0]
             .content
-            .contains("已接受的事实")
+            .contains("已接受的事实"),
+        "记忆不常驻 system prompt"
+    );
+    assert!(
+        provider.calls()[1]
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .contains("已接受的事实"),
+        "已接受条目应通过 memory_search 召回"
     );
 }
 
@@ -2057,7 +2257,13 @@ async fn m5_memory_extraction_respects_edited_candidate_status() {
 async fn m6_prompt_resources_are_injected_and_untrusted_config_warns() {
     let agent_store = MemoryAgentStore::with_messages(vec![("user", "帮我审查")]);
     let harness = harness(agent_store);
-    let provider = Arc::new(FakeProvider::new("fake-1", vec![FakeReply::text("ok")]));
+    let provider = Arc::new(FakeProvider::new(
+        "fake-1",
+        vec![
+            FakeReply::tool_call("call_1", "skill", r#"{"name":"review"}"#),
+            FakeReply::text("ok"),
+        ],
+    ));
     let mut run_spec = spec(&harness.spec_parts, provider.clone());
     run_spec.prompt_resources = vec![
         wc_agent::PromptResource {
@@ -2065,12 +2271,18 @@ async fn m6_prompt_resources_are_injected_and_untrusted_config_warns() {
             kind: "skill".into(),
             description: "代码审查技能".into(),
             body: "逐条检查 diff；先看测试。".into(),
+            intents: Vec::new(),
+            stages: Vec::new(),
+            tool_chain: Vec::new(),
         },
         wc_agent::PromptResource {
             name: "summarize".into(),
             kind: "template".into(),
             description: "总结改动".into(),
             body: "{args}".into(),
+            intents: Vec::new(),
+            stages: Vec::new(),
+            tool_chain: Vec::new(),
         },
     ];
     run_spec.prompt_warnings = vec!["项目目录 /x 含未信任的 .wind-chalk 配置".into()];
@@ -2078,12 +2290,23 @@ async fn m6_prompt_resources_are_injected_and_untrusted_config_warns() {
     let outcome = execute(run_spec).await;
     assert_eq!(outcome.status, "completed");
 
-    let system = &provider.calls()[0].messages[0].content;
+    let calls = provider.calls();
+    let system = &calls[0].messages[0].content;
     assert!(system.contains("## 技能与提示模板"), "{system}");
-    assert!(system.contains("### 技能：review"));
-    assert!(system.contains("逐条检查 diff"));
-    assert!(system.contains("- /summarize：总结改动"));
+    assert!(system.contains("- review：代码审查技能"), "{system}");
+    assert!(system.contains("- /summarize：总结改动"), "{system}");
+    assert!(
+        !system.contains("逐条检查 diff"),
+        "技能正文不常驻 system prompt"
+    );
     assert!(!system.contains("{args}"), "模板正文不进 system prompt");
+    assert!(
+        calls[0].tools.iter().any(|tool| tool.name == "skill"),
+        "应注册 skill 工具"
+    );
+    let body = &calls[1].messages.last().unwrap().content;
+    assert!(body.contains("逐条检查 diff；先看测试。"), "{body}");
+    assert!(body.contains("不赋予执行权限"), "{body}");
 
     let store = &harness.spec_parts.store;
     let resources = store
@@ -2312,4 +2535,124 @@ async fn m4_target_scope_deny_mode_blocks_without_human() {
         "{}",
         resolved.payload
     );
+}
+
+#[tokio::test]
+async fn skill_routing_injects_playbook_and_activates_tool_chain() {
+    let agent_store = MemoryAgentStore::with_messages(vec![("user", "请帮我扫描端口并识别服务")]);
+    let harness = harness(agent_store);
+    let provider = Arc::new(FakeProvider::new("fake-1", vec![FakeReply::text("done")]));
+    let mut run_spec = spec(&harness.spec_parts, provider.clone());
+    run_spec.prompt_resources = vec![wc_agent::PromptResource {
+        name: "port-service-enum".into(),
+        kind: "skill".into(),
+        description: "端口与服务发现".into(),
+        body: "步骤一：调用 port_scan。".into(),
+        intents: vec!["端口扫描".into(), "服务识别".into()],
+        stages: vec!["recon".into()],
+        tool_chain: vec!["port_scan".into(), "service_fingerprint".into()],
+    }];
+    let outcome = execute(run_spec).await;
+    assert_eq!(outcome.status, "completed");
+    let calls = provider.calls();
+    let tool_names: Vec<&str> = calls[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(tool_names.contains(&"tool_search"), "{tool_names:?}");
+    assert!(
+        tool_names.contains(&"port_scan"),
+        "工具链应被自动激活: {tool_names:?}"
+    );
+    assert!(
+        tool_names.contains(&"service_fingerprint"),
+        "工具链应被自动激活: {tool_names:?}"
+    );
+    let system = &calls[0].messages[0].content;
+    assert!(
+        system.contains("当前场景技能（自动匹配）：port-service-enum"),
+        "{system}"
+    );
+    assert!(
+        system.contains("port_scan → service_fingerprint"),
+        "{system}"
+    );
+}
+
+#[tokio::test]
+async fn deferred_tool_list_and_tool_call_dispatch_through_audit() {
+    let agent_store = MemoryAgentStore::with_messages(vec![("user", "inspect deferred tools")]);
+    let harness = harness(agent_store.clone());
+    let provider = Arc::new(FakeProvider::new(
+        "fake-1",
+        vec![
+            FakeReply::tool_call("call_1", "tool_list", r#"{}"#),
+            FakeReply::tool_call("call_2", "tool_list", r#"{"name":"http_fetch"}"#),
+            FakeReply::tool_call(
+                "call_3",
+                "tool_call",
+                r#"{"name":"read","arguments":{"path":"demo.txt"}}"#,
+            ),
+            FakeReply::text("done"),
+        ],
+    ));
+    let outcome = execute(spec(&harness.spec_parts, provider.clone())).await;
+    assert_eq!(outcome.status, "completed");
+    assert_eq!(outcome.turns, 4);
+
+    let calls = provider.calls();
+    let tool_names: Vec<&str> = calls[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(tool_names.contains(&"tool_list"));
+    assert!(tool_names.contains(&"tool_call"));
+    assert!(
+        !tool_names.contains(&"http_fetch"),
+        "安全工具 schema 应延迟加载"
+    );
+
+    let catalog = &calls[1].messages.last().unwrap().content;
+    assert!(catalog.contains("http_fetch"), "{catalog}");
+    assert!(!catalog.contains("\"properties\""), "目录不应含完整 schema");
+
+    let detail = &calls[2].messages.last().unwrap().content;
+    assert!(detail.contains("\"properties\""), "详情应含完整 schema");
+
+    let records = agent_store.tool_calls.lock().unwrap().clone();
+    assert!(
+        records
+            .iter()
+            .any(|record| record.tool_name == "read" && record.status == "ok"),
+        "tool_call 应审计真实工具名: {records:?}"
+    );
+    let result = &calls[3].messages.last().unwrap().content;
+    assert!(result.contains("hello"), "{result}");
+}
+
+#[tokio::test]
+async fn tool_call_does_not_bypass_risk_ceiling() {
+    let agent_store = MemoryAgentStore::with_messages(vec![("user", "write via tool_call")]);
+    let harness = harness(agent_store.clone());
+    let provider = Arc::new(FakeProvider::new(
+        "fake-1",
+        vec![
+            FakeReply::tool_call(
+                "call_1",
+                "tool_call",
+                r#"{"name":"write","arguments":{"path":"a.txt","content":"x"}}"#,
+            ),
+            FakeReply::text("done"),
+        ],
+    ));
+    let mut run_spec = spec(&harness.spec_parts, provider.clone());
+    run_spec.tools = Arc::new(ToolRegistry::builtin_with_ceiling(RiskLevel::Low));
+    let outcome = execute(run_spec).await;
+    assert_eq!(outcome.status, "completed");
+    assert!(!harness.spec_parts.workdir.join("a.txt").exists());
+    let calls = provider.calls();
+    let denied = &calls[1].messages.last().unwrap().content;
+    assert!(denied.contains("超过当前上限"), "{denied}");
 }

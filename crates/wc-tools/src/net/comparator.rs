@@ -3,8 +3,8 @@
 //! 先做动态内容清洗（时间戳 / nonce / 随机 ID / 数字），再按行与 token 计算相似度，
 //! 供 `request_replay`、`authz_diff`、`param_fuzz`、`xss_probe` 等共用。
 
-use std::collections::BTreeSet;
 use regex::Regex;
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -123,7 +123,8 @@ mod tests {
     #[test]
     fn ignores_dynamic_tokens_and_detects_real_diff() {
         let base = "<html><body>id=nonce=abcdef123456\n<span>ts=1700000000123</span>\nWelcome</body></html>";
-        let same = "<html><body>id=nonce=zzzz999888\n<span>ts=1700000000999</span>\nWelcome</body></html>";
+        let same =
+            "<html><body>id=nonce=zzzz999888\n<span>ts=1700000000999</span>\nWelcome</body></html>";
         let changed = "<html><body>id=nonce=abcdef123456\n<span>ts=1700000000123</span>\nAdmin panel</body></html>";
         assert!(compare(base, same).equal);
         let diff = compare(base, changed);

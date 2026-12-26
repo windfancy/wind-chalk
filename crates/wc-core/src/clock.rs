@@ -18,6 +18,29 @@ pub fn now_rfc3339() -> String {
     format_ms(now_ms())
 }
 
+/// 会话产物目录时间戳（本地时间 `YYYYMMDD-HHMMSS`；本地偏移不可得时用 UTC）。
+pub fn directory_timestamp(rfc3339: &str) -> Option<String> {
+    let parsed =
+        OffsetDateTime::parse(rfc3339.trim(), &time::format_description::well_known::Rfc3339)
+            .ok()?;
+    let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
+    parsed
+        .to_offset(offset)
+        .format(format_description!(
+            "[year][month][day]-[hour][minute][second]"
+        ))
+        .ok()
+}
+
+/// 本地时区的 `YYYY-MM-DD`（记忆日摘要按用户本地日期归档，避免 UTC 零点错位）。
+pub fn local_day_string() -> String {
+    let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
+    OffsetDateTime::now_utc()
+        .to_offset(offset)
+        .format(format_description!("[year]-[month]-[day]"))
+        .unwrap_or_else(|_| format_ms(now_ms())[..10].to_string())
+}
+
 /// 把 Unix 毫秒格式化为 RFC3339 UTC 毫秒字符串。
 pub fn format_ms(ms: u64) -> String {
     let seconds = (ms / 1000) as i64;

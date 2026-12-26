@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// 归档会话为只读：不允许发新消息/恢复/插话；取消归档后才能继续。
+pub(crate) fn ensure_not_archived(session: &SessionRow) -> Result<(), HttpError> {
+    if session.archived_at.is_some() {
+        return Err(HttpError(ApiError::new(
+            ErrorCode::Conflict,
+            "会话已归档（只读）：请先在历史归档中恢复后再继续",
+        )));
+    }
+    Ok(())
+}
+
 /// `GET /api/sessions?limit=`
 pub async fn list_sessions(
     State(state): State<Arc<AppState>>,
@@ -11,9 +22,15 @@ pub async fn list_sessions(
         .get("limit")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(50);
+    // `archived`：缺省/0 只看当前会话；1 只看历史归档；all 全部。
+    let archived = match query.get("archived").map(String::as_str).unwrap_or("0") {
+        "1" | "true" => Some(true),
+        "all" => None,
+        _ => Some(false),
+    };
     let sessions = state
         .store
-        .list_sessions(limit)
+        .list_sessions_filtered(limit, archived)
         .await
         .map_err(HttpError::from)?;
     let views: Vec<Value> = sessions
@@ -34,41 +51,152 @@ pub async fn create_session(
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty());
-    let cwd = match body.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-        Some(cwd) => Some(cwd.to_string()),
-        None => {
-            // `workspace.default_cwd`：新建会话未指定 cwd 时的默认工作目录（无效则报 400，不默默忽略）
-            let settings = settings_map(&state).await?;
-            let default_cwd = settings
-                .get("workspace.default_cwd")
-                .and_then(|value| value.as_str())
-                .map(str::trim)
-                .filter(|cwd| !cwd.is_empty())
-                .map(str::to_string);
-            if let Some(default_cwd) = &default_cwd
-                && !std::path::Path::new(default_cwd).is_dir()
-            {
+    let workspaces = state.store.list_workspaces().await.map_err(HttpError::from)?;
+    let canonical_text = |text: &str| {
+        let path = std::fs::canonicalize(text).unwrap_or_else(|_| std::path::PathBuf::from(text));
+        crate::workspaces::normalize_dir_text(&path.to_string_lossy())
+    };
+    let mut workspace_id = body.workspace_id;
+    let explicit_cwd = body.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty());
+    let cwd = if let Some(wid) = workspace_id {
+        // 工作空间绑定优先：cwd 一律为工作空间根目录；同时给 cwd 时要求一致。
+        let workspace = workspaces
+            .iter()
+            .find(|workspace| workspace.id == wid)
+            .cloned()
+            .ok_or_else(|| {
+                validation(vec![FieldProblem::new(
+                    "workspace_id",
+                    format!("工作空间不存在: {wid}"),
+                )])
+            })?;
+        if !std::path::Path::new(&workspace.root_path).is_dir() {
+            return Err(validation(vec![FieldProblem::new(
+                "workspace_id",
+                format!("工作空间目录不存在: {}", workspace.root_path),
+            )]));
+        }
+        if let Some(cwd) = explicit_cwd
+            && canonical_text(cwd) != canonical_text(&workspace.root_path)
+        {
+            return Err(validation(vec![FieldProblem::new(
+                "cwd",
+                "同时提供 workspace_id 与 cwd 时，cwd 必须等于工作空间根目录",
+            )]));
+        }
+        Some(workspace.root_path.clone())
+    } else if let Some(cwd) = explicit_cwd {
+        if !std::path::Path::new(cwd).is_dir() {
+            return Err(validation(vec![FieldProblem::new(
+                "cwd",
+                format!("工作目录不存在: {cwd}"),
+            )]));
+        }
+        // 会话目录只能选择已绑定的工作空间（不再允许未绑定的原始 cwd）。
+        let canonical_cwd = canonical_text(cwd);
+        let matched = workspaces
+            .iter()
+            .find(|workspace| canonical_text(&workspace.root_path) == canonical_cwd);
+        match matched {
+            Some(workspace) => {
+                workspace_id = Some(workspace.id);
+                Some(workspace.root_path.clone())
+            }
+            None => {
+                return Err(validation(vec![FieldProblem::new(
+                    "cwd",
+                    format!("目录未绑定为工作空间: {cwd}（请先在通用设置 → 工作空间绑定该目录）"),
+                )]));
+            }
+        }
+    } else {
+        // `workspace.default_cwd`：新建会话未指定工作目录时的默认目录（无效则报 400，不默默忽略）。
+        let settings = settings_map(&state).await?;
+        let default_cwd = settings
+            .get("workspace.default_cwd")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_string);
+        if let Some(default_cwd) = &default_cwd {
+            if !std::path::Path::new(default_cwd).is_dir() {
                 return Err(validation(vec![FieldProblem::new(
                     "cwd",
                     format!("默认工作目录（workspace.default_cwd）不存在: {default_cwd}"),
                 )]));
             }
-            default_cwd
+            let canonical_default = canonical_text(default_cwd);
+            match workspaces
+                .iter()
+                .find(|workspace| canonical_text(&workspace.root_path) == canonical_default)
+            {
+                Some(workspace) => {
+                    workspace_id = Some(workspace.id);
+                    Some(workspace.root_path.clone())
+                }
+                None => {
+                    return Err(validation(vec![FieldProblem::new(
+                        "cwd",
+                        format!(
+                            "默认工作目录（workspace.default_cwd）未绑定为工作空间: {default_cwd}"
+                        ),
+                    )]));
+                }
+            }
+        } else {
+            None
         }
     };
-    if let Some(cwd) = cwd.as_deref()
-        && !std::path::Path::new(cwd).is_dir()
-    {
-        return Err(validation(vec![FieldProblem::new(
-            "cwd",
-            format!("工作目录不存在: {cwd}"),
-        )]));
+    // 资产组绑定（可选）：先校验组都存在，避免创建会话后才发现非法。
+    let asset_group_ids: Vec<String> = body
+        .asset_group_ids
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if !asset_group_ids.is_empty() {
+        let groups = state
+            .store
+            .list_asset_groups()
+            .await
+            .map_err(HttpError::from)?;
+        let missing: Vec<String> = asset_group_ids
+            .iter()
+            .filter(|id| !groups.iter().any(|group| &group.id == *id))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(validation(vec![FieldProblem::new(
+                "asset_group_ids",
+                format!("资产组不存在: {}", missing.join(", ")),
+            )]));
+        }
     }
     state
         .store
         .create_session(&id, title, cwd.as_deref())
         .await
         .map_err(HttpError::from)?;
+    if !asset_group_ids.is_empty() {
+        state
+            .store
+            .set_session_asset_groups(&id, &asset_group_ids)
+            .await
+            .map_err(HttpError::from)?;
+    }
+    if let Some(wid) = workspace_id {
+        let _ = state.store.set_session_workspace(&id, Some(wid)).await;
+        if let Some(workspace) = workspaces.iter().find(|workspace| workspace.id == wid) {
+            let root = std::path::Path::new(&workspace.root_path);
+            let _ = crate::trust::approve(&state.paths, root);
+            let _ = crate::workspaces::ensure_agents_md(root, workspace);
+            if let Some(dir) = crate::workspaces::session_output_dir(&state.store, &id).await {
+                let _ = crate::workspaces::ensure_output_dirs(&dir);
+            }
+        }
+    }
     let session = state
         .store
         .get_session(&id)
@@ -135,6 +263,33 @@ pub async fn rename_session(
             format!("工作目录不存在: {cwd}"),
         )]));
     }
+    // 已绑定工作空间时，会话目录只能切到已绑定的工作空间根目录（自动同步 workspace_id）。
+    let mut matched_workspace: Option<i64> = None;
+    let mut matched_root: Option<String> = None;
+    if let Some(cwd) = cwd_change.as_deref().filter(|cwd| !cwd.is_empty()) {
+        let workspaces = state.store.list_workspaces().await.map_err(HttpError::from)?;
+        let canonical = |text: &str| {
+            let path =
+                std::fs::canonicalize(text).unwrap_or_else(|_| std::path::PathBuf::from(text));
+            crate::workspaces::normalize_dir_text(&path.to_string_lossy())
+        };
+        let target = canonical(cwd);
+        match workspaces
+            .iter()
+            .find(|workspace| canonical(&workspace.root_path) == target)
+        {
+            Some(workspace) => {
+                matched_workspace = Some(workspace.id);
+                matched_root = Some(workspace.root_path.clone());
+            }
+            None => {
+                return Err(validation(vec![FieldProblem::new(
+                    "cwd",
+                    format!("目录未绑定为工作空间: {cwd}（请在通用设置 → 工作空间绑定）"),
+                )]));
+            }
+        }
+    }
     if title.is_none() && cwd_change.is_none() {
         return Err(validation(vec![FieldProblem::new(
             "title",
@@ -152,14 +307,22 @@ pub async fn rename_session(
         }
     }
     if let Some(cwd) = cwd_change.as_deref() {
-        let cwd_value = (!cwd.is_empty()).then_some(cwd);
+        let effective = matched_root.as_deref().or_else(|| (!cwd.is_empty()).then_some(cwd));
         let updated = state
             .store
-            .update_session_cwd(&session_id, cwd_value)
+            .update_session_cwd(&session_id, effective)
             .await
             .map_err(HttpError::from)?;
         if !updated {
             return Err(session_not_found(&session_id));
+        }
+        if let Some(workspace_id) = matched_workspace {
+            let _ = state
+                .store
+                .set_session_workspace(&session_id, Some(workspace_id))
+                .await;
+        } else if cwd.is_empty() {
+            let _ = state.store.set_session_workspace(&session_id, None).await;
         }
     }
     let session = state
@@ -169,6 +332,57 @@ pub async fn rename_session(
         .map_err(HttpError::from)?
         .ok_or_else(|| session_not_found(&session_id))?;
     Ok(Json(json!({ "session": session_view(&state, session) })))
+}
+
+/// `POST /api/sessions/{id}/archive`：归档会话（仅无活动运行时允许；归档后只读）。
+pub async fn archive_session(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    let session = resolve_session(&state, &session_id).await?;
+    if session.archived_at.is_some() {
+        return Ok(Json(json!({ "archived": true, "session": session_view(&state, session) })));
+    }
+    if state.runs.is_running(&session_id) || session.active_run_id.is_some() {
+        return Err(HttpError(ApiError::new(
+            ErrorCode::ActiveRun,
+            "会话仍在运行：请先取消或等待运行结束后再归档",
+        )));
+    }
+    let updated = state
+        .store
+        .set_session_archived(&session_id, true)
+        .await
+        .map_err(HttpError::from)?;
+    if !updated {
+        return Err(HttpError(ApiError::new(
+            ErrorCode::Conflict,
+            "归档失败：会话可能仍在运行",
+        )));
+    }
+    let session = resolve_session(&state, &session_id).await?;
+    Ok(Json(json!({ "archived": true, "session": session_view(&state, session) })))
+}
+
+/// `POST /api/sessions/{id}/unarchive`：取消归档（恢复为当前会话）。
+pub async fn unarchive_session(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, HttpError> {
+    let _ = resolve_session(&state, &session_id).await?;
+    let updated = state
+        .store
+        .set_session_archived(&session_id, false)
+        .await
+        .map_err(HttpError::from)?;
+    if !updated {
+        return Err(HttpError(ApiError::new(
+            ErrorCode::Conflict,
+            "取消归档失败：会话未归档",
+        )));
+    }
+    let session = resolve_session(&state, &session_id).await?;
+    Ok(Json(json!({ "archived": false, "session": session_view(&state, session) })))
 }
 
 /// `DELETE /api/sessions/{id}`
@@ -187,8 +401,10 @@ pub async fn delete_session(
     if !deleted {
         return Err(session_not_found(&session_id));
     }
-    state.runs.finish(&session_id);
+    cancel_descendant_subagents(&state, &session_id).await;
+    state.runs.finish_session(&session_id);
     drop_gate(&state, &session_id);
+    state.approvals.cancel_for_session(&session_id, None);
     state.questions.cancel_for_session(&session_id);
     let _ = state.store.cancel_pending_questions(&session_id).await;
     Ok(Json(json!({ "deleted": true })))
@@ -260,6 +476,7 @@ pub async fn post_message(
         .await
         .map_err(HttpError::from)?
         .ok_or_else(|| session_not_found(&session_id))?;
+    ensure_not_archived(&session)?;
 
     if state.runs.is_running(&session_id) || session.active_run_id.is_some() {
         return Err(HttpError(ApiError::new(
@@ -322,6 +539,12 @@ pub async fn post_message(
             .await;
     }
     // 附件写入证据库（`evidence.kind = attachment`，§5.7）：附件可被证据引用/导出。
+    let attachment_evidence_dir = crate::workspaces::evidence_dir_for_session(
+        &state.store,
+        &session_id,
+        &state.paths.evidence_dir,
+    )
+    .await;
     for row in &attached_rows {
         let Ok(bytes) = std::fs::read(state.paths.files_dir.join(&row.sha256)) else {
             continue;
@@ -329,12 +552,13 @@ pub async fn post_message(
         if let Err(error) = state
             .store
             .write_evidence(
-                &state.paths.evidence_dir,
+                &attachment_evidence_dir,
                 wc_store::NewEvidence {
                     session_id: session_id.clone(),
                     run_id: None,
                     tool_call_id: None,
                     kind: "attachment".to_string(),
+                    node_key: None,
                     bytes,
                     mime: Some(row.mime.clone()),
                     meta_json: Some(
@@ -398,7 +622,8 @@ pub async fn post_message(
             .await
             .unwrap_or(None),
         None,
-    );
+    )
+    .await;
 
     Ok((
         StatusCode::CREATED,
@@ -408,6 +633,18 @@ pub async fn post_message(
             "channel_seq": message.channel_seq,
         })),
     ))
+}
+
+/// 取消某会话根下仍在运行的全部子代理运行（父子级联取消）。
+pub(crate) async fn cancel_descendant_subagents(state: &Arc<AppState>, root_session_id: &str) {
+    let Ok(rows) = state.store.list_subagents(root_session_id).await else {
+        return;
+    };
+    for row in rows {
+        if matches!(row.status.as_str(), "queued" | "running") {
+            state.runs.cancel(&row.child_session_id);
+        }
+    }
 }
 
 /// `POST /api/sessions/{id}/cancel`
@@ -425,6 +662,8 @@ pub async fn cancel_session(
         return Err(session_not_found(&session_id));
     }
     let cancelled = state.runs.cancel(&session_id);
+    cancel_descendant_subagents(&state, &session_id).await;
+    state.approvals.cancel_for_session(&session_id, None);
     state.questions.cancel_for_session(&session_id);
     let _ = state.store.cancel_pending_questions(&session_id).await;
     Ok(Json(json!({ "cancelled": cancelled })))
@@ -467,6 +706,7 @@ async fn queue_input(
         .await
         .map_err(HttpError::from)?
         .ok_or_else(|| session_not_found(session_id))?;
+    ensure_not_archived(&session)?;
     if !state.runs.is_running(session_id) && session.active_run_id.is_none() {
         return Err(HttpError(ApiError::new(
             ErrorCode::Conflict,
@@ -501,6 +741,7 @@ pub async fn resume_session(
         .await
         .map_err(HttpError::from)?
         .ok_or_else(|| session_not_found(&session_id))?;
+    ensure_not_archived(&session)?;
     if state.runs.is_running(&session_id) || session.active_run_id.is_some() {
         return Err(HttpError(ApiError::new(
             ErrorCode::ActiveRun,
@@ -579,7 +820,8 @@ pub async fn resume_session(
             .await
             .unwrap_or(None),
         None,
-    );
+    )
+    .await;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "run_id": run.id, "message_id": message.id })),
@@ -780,6 +1022,7 @@ pub async fn get_usage(
     let input_tokens: i64 = rows.iter().map(|row| row.input_tokens).sum();
     let output_tokens: i64 = rows.iter().map(|row| row.output_tokens).sum();
     let cache_read_tokens: i64 = rows.iter().map(|row| row.cache_read_tokens).sum();
+    let cache_creation_tokens: i64 = rows.iter().map(|row| row.cache_creation_tokens).sum();
     let cost_usd: f64 = rows.iter().map(|row| row.cost_usd).sum();
     Ok(Json(json!({
         "rows": rows,
@@ -790,6 +1033,7 @@ pub async fn get_usage(
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cache_read_tokens": cache_read_tokens,
+            "cache_creation_tokens": cache_creation_tokens,
             "cost_usd": (cost_usd * 1_000_000.0).round() / 1_000_000.0,
         },
     })))
@@ -934,6 +1178,7 @@ pub async fn manual_compact(
                 input_tokens: stat.usage.input as i64,
                 output_tokens: stat.usage.output as i64,
                 cache_read_tokens: stat.usage.cache_read as i64,
+                cache_creation_tokens: stat.usage.cache_creation as i64,
                 cost_usd: priced.map(|(cost, _)| cost),
                 price_version: priced.map(|(_, version)| version.to_string()),
                 status: if stat.degraded() { "fallback" } else { "ok" }.to_string(),

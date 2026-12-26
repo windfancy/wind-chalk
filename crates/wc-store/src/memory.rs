@@ -24,6 +24,14 @@ pub struct MemoryRow {
     /// `candidate` / `accepted` / `rejected`
     pub status: String,
     pub source_json: Option<String>,
+    #[serde(default)]
+    pub asset_ids_json: String,
+    #[serde(default)]
+    pub evidence_ids_json: String,
+    #[serde(default)]
+    pub scope_key: String,
+    #[serde(default)]
+    pub valid_until: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -43,6 +51,10 @@ pub struct NewMemory {
     pub relation_json: Option<String>,
     pub status: String,
     pub source_json: Option<String>,
+    pub asset_ids_json: String,
+    pub evidence_ids_json: String,
+    pub scope_key: String,
+    pub valid_until: Option<String>,
 }
 
 /// 列表过滤条件。
@@ -59,6 +71,22 @@ pub struct MemoryFilter {
 }
 
 /// 去重用的文本标准化：去首尾空白、折叠内部空白、小写。
+/// 取规范化文本的首个词做 SQL LIKE 预筛模式（避免全表拉进 Rust 精排）。
+fn first_token_pattern(normalized: &str) -> Option<String> {
+    let token = normalized.split_whitespace().next()?;
+    if token.chars().count() < 2 {
+        return None;
+    }
+    let token: String = token.chars().take(40).collect();
+    Some(format!(
+        "%{}%",
+        token
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    ))
+}
+
 pub fn normalize_memory_text(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
@@ -83,6 +111,10 @@ impl SqliteStore {
             relation_json: input.relation_json,
             status: input.status,
             source_json: input.source_json,
+            asset_ids_json: input.asset_ids_json,
+            evidence_ids_json: input.evidence_ids_json,
+            scope_key: input.scope_key,
+            valid_until: input.valid_until,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -90,8 +122,8 @@ impl SqliteStore {
         self.db()
             .run(move |conn| {
                 conn.execute(
-                    "INSERT INTO memory_entries(id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    "INSERT INTO memory_entries(id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, asset_ids_json, evidence_ids_json, scope_key, valid_until, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                     params![
                         cloned.id,
                         cloned.scope,
@@ -105,6 +137,10 @@ impl SqliteStore {
                         cloned.relation_json,
                         cloned.status,
                         cloned.source_json,
+                        cloned.asset_ids_json,
+                        cloned.evidence_ids_json,
+                        cloned.scope_key,
+                        cloned.valid_until,
                         cloned.created_at,
                         cloned.updated_at
                     ],
@@ -125,7 +161,7 @@ impl SqliteStore {
         self.db()
             .run(move |conn| {
                 let mut statement = conn.prepare(
-                    "SELECT id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, created_at, updated_at
+                    "SELECT id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, asset_ids_json, evidence_ids_json, scope_key, valid_until, created_at, updated_at
                      FROM memory_entries
                      WHERE (?1 IS NULL OR scope = ?1)
                        AND (?2 IS NULL OR status = ?2)
@@ -172,7 +208,7 @@ impl SqliteStore {
             .run(move |conn| {
                 Ok(conn
                     .query_row(
-                        "SELECT id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, created_at, updated_at
+                        "SELECT id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, asset_ids_json, evidence_ids_json, scope_key, valid_until, created_at, updated_at
                          FROM memory_entries WHERE id = ?1",
                         params![id],
                         row_to_memory,
@@ -192,11 +228,13 @@ impl SqliteStore {
         let exclude = exclude_id.map(str::to_string);
         self.db()
             .run(move |conn| {
+                let pattern = first_token_pattern(&normalized);
                 let mut statement = conn.prepare(
-                    "SELECT id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, created_at, updated_at
-                     FROM memory_entries WHERE status != 'rejected'",
+                    "SELECT id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, asset_ids_json, evidence_ids_json, scope_key, valid_until, created_at, updated_at
+                     FROM memory_entries WHERE status != 'rejected'
+                       AND (?1 IS NULL OR lower(text) LIKE ?1 ESCAPE '\\')",
                 )?;
-                let rows = statement.query_map([], row_to_memory)?;
+                let rows = statement.query_map(params![pattern], row_to_memory)?;
                 let mut hits = Vec::new();
                 for row in rows {
                     let row = row?;
@@ -224,11 +262,14 @@ impl SqliteStore {
         let normalized = normalized_text.to_string();
         self.db()
             .run(move |conn| {
+                let pattern = first_token_pattern(&normalized);
                 let mut statement = conn.prepare(
-                    "SELECT id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, created_at, updated_at
-                     FROM memory_entries WHERE status = 'rejected' ORDER BY updated_at DESC",
+                    "SELECT id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, asset_ids_json, evidence_ids_json, scope_key, valid_until, created_at, updated_at
+                     FROM memory_entries WHERE status = 'rejected'
+                       AND (?1 IS NULL OR lower(text) LIKE ?1 ESCAPE '\\')
+                     ORDER BY updated_at DESC",
                 )?;
-                let rows = statement.query_map([], row_to_memory)?;
+                let rows = statement.query_map(params![pattern], row_to_memory)?;
                 for row in rows {
                     let row = row?;
                     if row.kind.ends_with("_summary") {
@@ -337,7 +378,7 @@ impl SqliteStore {
             .await
     }
 
-    /// 合并写入 L1 会话摘要（同 session 只留一行；`text` 为完整摘要，直接替换）。
+    /// 写入 L1 会话摘要（同 session 只留一行；单事务 upsert，`text` 为完整摘要）。
     pub async fn upsert_session_summary(
         &self,
         session_id: &str,
@@ -345,51 +386,65 @@ impl SqliteStore {
         text: &str,
         source_json: Option<&str>,
     ) -> Result<MemoryRow> {
-        let existing = self
-            .list_memory(MemoryFilter {
-                scope: Some("session".into()),
-                session_id: Some(session_id.to_string()),
-                kind: Some("session_summary".into()),
-                limit: 1,
-                ..Default::default()
+        let session_id = session_id.to_string();
+        let day = day.to_string();
+        let text = text.to_string();
+        let source_json = source_json.map(str::to_string);
+        let new_id = wc_core::ids::new_id("mem");
+        let now = wc_core::clock::now_rfc3339();
+        self.db()
+            .run(move |conn| {
+                let transaction = conn.transaction_with_behavior(
+                    rusqlite::TransactionBehavior::Immediate,
+                )?;
+                let existing: Option<String> = transaction
+                    .query_row(
+                        "SELECT id FROM memory_entries
+                         WHERE scope = 'session' AND session_id = ?1 AND kind = 'session_summary'
+                         LIMIT 1",
+                        params![session_id],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                let id = match existing {
+                    Some(existing) => {
+                        transaction.execute(
+                            "UPDATE memory_entries SET text = ?2, status = 'accepted',
+                                    day = COALESCE(?3, day), updated_at = ?4
+                             WHERE id = ?1",
+                            params![existing, text, day, now],
+                        )?;
+                        existing
+                    }
+                    None => {
+                        transaction.execute(
+                            "INSERT INTO memory_entries(id, scope, session_id, day, layer, kind, text,
+                                                        entity, aliases_json, relation_json, status,
+                                                        source_json, created_at, updated_at)
+                             VALUES (?1, 'session', ?2, ?3, 'l1', 'session_summary', ?4, NULL, NULL, NULL,
+                                     'accepted', ?5, ?6, ?6)",
+                            params![
+                                new_id,
+                                session_id,
+                                day,
+                                text,
+                                source_json.unwrap_or_else(|| "{}".into()),
+                                now
+                            ],
+                        )?;
+                        new_id
+                    }
+                };
+                let row = transaction.query_row(
+                    "SELECT id, scope, session_id, day, layer, kind, text, entity, aliases_json, relation_json, status, source_json, asset_ids_json, evidence_ids_json, scope_key, valid_until, created_at, updated_at
+                     FROM memory_entries WHERE id = ?1",
+                    params![id],
+                    row_to_memory,
+                )?;
+                transaction.commit()?;
+                Ok(row)
             })
-            .await?
-            .into_iter()
-            .next();
-        if let Some(row) = existing {
-            let _ = self
-                .update_memory_content(
-                    &row.id,
-                    text,
-                    "session_summary",
-                    None,
-                    None,
-                    None,
-                    "accepted",
-                )
-                .await?;
-            let mut updated = row;
-            updated.text = text.to_string();
-            updated.status = "accepted".to_string();
-            return Ok(updated);
-        }
-        self.insert_memory(NewMemory {
-            id: wc_core::ids::new_id("mem"),
-            scope: "session".into(),
-            session_id: Some(session_id.to_string()),
-            day: Some(day.to_string()),
-            layer: Some("l1".into()),
-            kind: "session_summary".into(),
-            text: text.to_string(),
-            entity: None,
-            aliases_json: None,
-            relation_json: None,
-            status: "accepted".into(),
-            source_json: source_json
-                .map(str::to_string)
-                .or_else(|| Some("{}".into())),
-        })
-        .await
+            .await
     }
 
     /// 记录一条记忆抽取器决定不记的内容（0.1.1 审计留痕）。
@@ -469,6 +524,10 @@ impl SqliteStore {
             source_json: source_json
                 .map(str::to_string)
                 .or_else(|| Some("{}".into())),
+            asset_ids_json: "[]".into(),
+            evidence_ids_json: "[]".into(),
+            scope_key: String::new(),
+            valid_until: None,
         })
         .await
     }
@@ -641,7 +700,11 @@ fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
         relation_json: row.get(9)?,
         status: row.get(10)?,
         source_json: row.get(11)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
+        asset_ids_json: row.get(12)?,
+        evidence_ids_json: row.get(13)?,
+        scope_key: row.get(14)?,
+        valid_until: row.get(15)?,
+        created_at: row.get(16)?,
+        updated_at: row.get(17)?,
     })
 }

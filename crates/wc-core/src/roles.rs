@@ -1,4 +1,4 @@
-//! 角色与绑定（§4.2 / §4.8）：`executor / planner / compactor / memory / judge / digest / worker`。
+//! 角色与绑定（§4.2 / §4.8）：`executor / planner / compactor / memory / digest / worker / approver`。
 //!
 //! 解析规则（单一口径）：
 //! 1. 角色显式绑定（`role_bindings`）；
@@ -24,9 +24,10 @@ pub enum Role {
     Planner,
     Compactor,
     Memory,
-    Judge,
     Digest,
     Worker,
+    /// 审批角色：模型自动审批工具调用、证据真实性与 finding 审核建议。
+    Approver,
 }
 
 impl Role {
@@ -36,9 +37,9 @@ impl Role {
         Role::Planner,
         Role::Compactor,
         Role::Memory,
-        Role::Judge,
         Role::Digest,
         Role::Worker,
+        Role::Approver,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -47,9 +48,9 @@ impl Role {
             Self::Planner => "planner",
             Self::Compactor => "compactor",
             Self::Memory => "memory",
-            Self::Judge => "judge",
             Self::Digest => "digest",
             Self::Worker => "worker",
+            Self::Approver => "approver",
         }
     }
 
@@ -59,9 +60,9 @@ impl Role {
             "planner" => Some(Self::Planner),
             "compactor" => Some(Self::Compactor),
             "memory" => Some(Self::Memory),
-            "judge" => Some(Self::Judge),
             "digest" => Some(Self::Digest),
             "worker" => Some(Self::Worker),
+            "approver" => Some(Self::Approver),
             _ => None,
         }
     }
@@ -289,6 +290,7 @@ mod tests {
                 cache: CacheMode::Automatic,
                 ..Caps::default()
             },
+            pricing: None,
             enabled,
         }
     }
@@ -411,7 +413,7 @@ mod tests {
         assert!(fields.contains(&"roles.planner.max_output"), "{fields:?}");
         assert!(fields.contains(&"roles.planner.fallbacks[0]"), "{fields:?}");
 
-        let disabled = binding(Role::Judge, "off", &[]);
+        let disabled = binding(Role::Compactor, "off", &[]);
         let problems = validate_bindings(&[disabled], &profiles);
         assert!(
             problems.iter().any(|p| p.message.contains("已停用")),

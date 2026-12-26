@@ -30,7 +30,11 @@ fn bad_args(message: impl Into<String>) -> ToolOutcome {
     ToolOutcome::failed(wc_core::ErrorCode::ToolArgs, message)
 }
 
-fn check_host_scope(host: &str, port: Option<u16>, scope: Option<&TargetScope>) -> Result<(), String> {
+pub(crate) fn check_host_scope(
+    host: &str,
+    port: Option<u16>,
+    scope: Option<&TargetScope>,
+) -> Result<(), String> {
     let Some(scope) = scope.filter(|scope| !scope.is_empty()) else {
         return Ok(());
     };
@@ -143,7 +147,9 @@ impl Tool for CertInspectTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "cert_inspect".into(),
-            description: "自研 TLS 握手获取证书链，解析 Subject/Issuer/有效期/SAN/签名算法与 SHA-256 指纹。".into(),
+            description:
+                "自研 TLS 握手获取证书链，解析 Subject/Issuer/有效期/SAN/签名算法与 SHA-256 指纹。"
+                    .into(),
             parameters: schema(
                 json!({
                     "host": { "type": "string" },
@@ -196,7 +202,11 @@ fn extract_links(html: &str, base_url: &str) -> Vec<String> {
         let Some(raw) = capture.get(1).map(|m| m.as_str()) else {
             continue;
         };
-        if raw.starts_with('#') || raw.starts_with("javascript:") || raw.starts_with("mailto:") || raw.starts_with("data:") {
+        if raw.starts_with('#')
+            || raw.starts_with("javascript:")
+            || raw.starts_with("mailto:")
+            || raw.starts_with("data:")
+        {
             continue;
         }
         if let Ok(joined) = base.join(raw) {
@@ -269,7 +279,8 @@ impl Tool for CrawlTool {
             }
             queue.remove(0);
             visited.insert(url.clone());
-            match net::http_request("GET", &url, &[], None, &cfg, &ctx.cancel, scope.as_ref()).await {
+            match net::http_request("GET", &url, &[], None, &cfg, &ctx.cancel, scope.as_ref()).await
+            {
                 Ok(response) => {
                     let text = response.body_text();
                     let title = title_regex
@@ -329,7 +340,9 @@ impl Tool for ApiDiscoverTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "api_discover".into(),
-            description: "探测 OpenAPI/Swagger/GraphQL/robots/sitemap 等 API 线索，返回命中路径与内容摘要。".into(),
+            description:
+                "探测 OpenAPI/Swagger/GraphQL/robots/sitemap 等 API 线索，返回命中路径与内容摘要。"
+                    .into(),
             parameters: schema(
                 json!({
                     "url": { "type": "string", "description": "目标根 URL（如 https://example.com）" },
@@ -374,18 +387,30 @@ impl Tool for ApiDiscoverTool {
                 hits.push(json!({"path": path, "error": error}));
                 continue;
             }
-            if let Ok(response) =
-                net::http_request("GET", &target_url, &[], None, &cfg, &ctx.cancel, scope.as_ref()).await
+            if let Ok(response) = net::http_request(
+                "GET",
+                &target_url,
+                &[],
+                None,
+                &cfg,
+                &ctx.cancel,
+                scope.as_ref(),
+            )
+            .await
                 && (200..300).contains(&response.status)
             {
                 let text = response.body_text();
-                let hint = if path.contains("graphql") && text.to_ascii_lowercase().contains("__schema") {
-                    "graphql_introspection"
-                } else if path.contains("openapi") || path.contains("swagger") || path.contains("api-docs") {
-                    "openapi_spec"
-                } else {
-                    "document"
-                };
+                let hint =
+                    if path.contains("graphql") && text.to_ascii_lowercase().contains("__schema") {
+                        "graphql_introspection"
+                    } else if path.contains("openapi")
+                        || path.contains("swagger")
+                        || path.contains("api-docs")
+                    {
+                        "openapi_spec"
+                    } else {
+                        "document"
+                    };
                 hits.push(json!({
                     "path": path,
                     "status": response.status,
@@ -418,7 +443,11 @@ const DEFAULT_SIGNATURES: &[(&str, &str, &str)] = &[
     ("Next.js", "body", "(?i)__next|/_next/static/"),
     ("Vue", "body", "(?i)vue\\.min\\.js|__vue__"),
     ("jQuery", "body", "(?i)jquery[.-]?\\d"),
-    ("Spring Boot", "body", "(?i)whitelabel error page|spring-boot"),
+    (
+        "Spring Boot",
+        "body",
+        "(?i)whitelabel error page|spring-boot",
+    ),
     ("Swagger UI", "body", "(?i)swagger-ui"),
 ];
 
@@ -433,7 +462,9 @@ impl Tool for WebFingerprintTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "web_fingerprint".into(),
-            description: "根据响应头与正文识别 Web 框架/CMS/组件及版本，输出可交给 cve_match 的组件清单。".into(),
+            description:
+                "根据响应头与正文识别 Web 框架/CMS/组件及版本，输出可交给 cve_match 的组件清单。"
+                    .into(),
             parameters: schema(
                 json!({
                     "url": { "type": "string" },
@@ -454,10 +485,12 @@ impl Tool for WebFingerprintTool {
         };
         let cfg = crate::sec_tools::core::net_config_of(ctx);
         let scope = net::scope_from_env(ctx.env.as_deref());
-        let response = match net::http_request("GET", url, &[], None, &cfg, &ctx.cancel, scope.as_ref()).await {
-            Ok(response) => response,
-            Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, error),
-        };
+        let response =
+            match net::http_request("GET", url, &[], None, &cfg, &ctx.cancel, scope.as_ref()).await
+            {
+                Ok(response) => response,
+                Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, error),
+            };
         let body = response.body_text();
         let mut signatures: Vec<(String, String, String)> = DEFAULT_SIGNATURES
             .iter()
@@ -468,15 +501,26 @@ impl Tool for WebFingerprintTool {
         if let Some(path) = args.get("signatures_path").and_then(Value::as_str) {
             let resolved = match crate::scope::resolve_in_scope(ctx, path) {
                 Ok(path) => path,
-                Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::ScopeViolation, error.to_string()),
+                Err(error) => {
+                    return ToolOutcome::failed(
+                        wc_core::ErrorCode::ScopeViolation,
+                        error.to_string(),
+                    );
+                }
             };
             let text = match tokio::fs::read_to_string(&resolved).await {
                 Ok(text) => text,
-                Err(error) => return ToolOutcome::failed(wc_core::ErrorCode::Internal, error.to_string()),
+                Err(error) => {
+                    return ToolOutcome::failed(wc_core::ErrorCode::Internal, error.to_string());
+                }
             };
             let parsed: Vec<(String, String, String)> = match serde_json::from_str(&text) {
                 Ok(parsed) => parsed,
-                Err(error) => return bad_args(format!("签名文件格式应为 [[name, location, regex], ...]: {error}")),
+                Err(error) => {
+                    return bad_args(format!(
+                        "签名文件格式应为 [[name, location, regex], ...]: {error}"
+                    ));
+                }
             };
             signatures = parsed;
         }
@@ -600,7 +644,8 @@ impl Tool for CveMatchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "cve_match".into(),
-            description: "用组件名与版本匹配本地离线 OSV/CVE 索引（不联网、不硬编码漏洞库）。".into(),
+            description: "用组件名与版本匹配本地离线 OSV/CVE 索引（不联网、不硬编码漏洞库）。"
+                .into(),
             parameters: schema(
                 json!({
                     "components": { "type": "array", "items": {"type": "object"}, "description": "[{name, version?}]" },
@@ -628,7 +673,10 @@ impl Tool for CveMatchTool {
             Ok(path) => path,
             Err(error) => {
                 if args.get("index_path").is_some() {
-                    return ToolOutcome::failed(wc_core::ErrorCode::ScopeViolation, error.to_string());
+                    return ToolOutcome::failed(
+                        wc_core::ErrorCode::ScopeViolation,
+                        error.to_string(),
+                    );
                 }
                 match crate::scope::resolve_in_scope(ctx, "osv.json") {
                     Ok(path) => path,
@@ -645,7 +693,8 @@ impl Tool for CveMatchTool {
             Ok(text) => text,
             Err(error) => {
                 return ToolOutcome::ok(
-                    json!({"note": format!("无法读取离线索引: {error}"), "matches": []}).to_string(),
+                    json!({"note": format!("无法读取离线索引: {error}"), "matches": []})
+                        .to_string(),
                 );
             }
         };
@@ -676,7 +725,10 @@ impl Tool for CveMatchTool {
                     let vulnerable = if version.is_empty() {
                         true
                     } else {
-                        affected.ranges.iter().any(|range| version_in_range(version, &range.events))
+                        affected
+                            .ranges
+                            .iter()
+                            .any(|range| version_in_range(version, &range.events))
                     };
                     if vulnerable {
                         matches.push(json!({
@@ -729,8 +781,14 @@ mod tests {
     #[test]
     fn version_range_matches_osv_events() {
         let events = vec![
-            OsvEvent { introduced: Some("1.0.0".into()), fixed: None },
-            OsvEvent { introduced: None, fixed: Some("2.1.0".into()) },
+            OsvEvent {
+                introduced: Some("1.0.0".into()),
+                fixed: None,
+            },
+            OsvEvent {
+                introduced: None,
+                fixed: Some("2.1.0".into()),
+            },
         ];
         assert!(version_in_range("1.9.0", &events));
         assert!(!version_in_range("2.1.0", &events));

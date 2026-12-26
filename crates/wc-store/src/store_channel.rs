@@ -46,7 +46,7 @@ impl SqliteStore {
                 let now = wc_core::clock::now_rfc3339();
                 conn.execute(
                     "INSERT INTO sessions(id, title, cwd, status, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, 'active', ?4, ?4)",
+                     VALUES (?1, ?2, ?3, 'idle', ?4, ?4)",
                     params![session_id, title, cwd, now],
                 )?;
                 Ok(())
@@ -73,7 +73,7 @@ impl SqliteStore {
                 let now = wc_core::clock::now_rfc3339();
                 conn.execute(
                     "INSERT INTO sessions(id, title, cwd, status, created_at, updated_at, parent_session_id, kind, subagent_role)
-                     VALUES (?1, ?2, ?3, 'active', ?4, ?4, ?5, 'subagent', ?6)",
+                     VALUES (?1, ?2, ?3, 'idle', ?4, ?4, ?5, 'subagent', ?6)",
                     params![session_id, title, cwd, now, parent_session_id, role],
                 )?;
                 Ok(())
@@ -286,7 +286,13 @@ impl SqliteStore {
         session_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<wc_core::ChannelMessage>> {
-        let pattern = format!("%{}%", query.replace('%', "\\%").replace('_', "\\_"));
+        let pattern = format!(
+            "%{}%",
+            query
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
         let session = session_id.map(str::to_string);
         let limit = limit.clamp(1, 500) as i64;
         self.db
@@ -296,7 +302,7 @@ impl SqliteStore {
                      FROM channel_messages
                      WHERE (?1 IS NULL OR session_id = ?1)
                        AND (payload_json LIKE ?2 ESCAPE '\\' OR kind LIKE ?2 ESCAPE '\\' OR actor LIKE ?2 ESCAPE '\\')
-                     ORDER BY seq DESC LIMIT ?3",
+                     ORDER BY created_at DESC, seq DESC LIMIT ?3",
                 )?;
                 let rows = statement.query_map(params![session, pattern, limit], |row| {
                     Ok((

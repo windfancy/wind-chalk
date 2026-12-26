@@ -4,9 +4,8 @@
 //! 避免在 tokio worker 线程上做 `std::thread::sleep`。
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
-
-use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Clone, Debug)]
 pub struct TokenBucket {
@@ -18,7 +17,11 @@ pub struct TokenBucket {
 
 impl TokenBucket {
     pub fn new(rate: f64, capacity: f64) -> Self {
-        let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+        let rate = if rate.is_finite() && rate > 0.0 {
+            rate
+        } else {
+            1.0
+        };
         let capacity = capacity.max(1.0);
         Self {
             rate,
@@ -61,7 +64,8 @@ impl TokenBucket {
 /// 按 bucket key 分桶的共享限速器（`rate_policy` 的运行时载体）。
 #[derive(Debug, Default)]
 pub struct RateLimiter {
-    states: AsyncMutex<HashMap<String, TokenBucket>>,
+    /// 短临界区互斥锁：只在纯计算 `acquire(now)` 期间持有，绝不在锁内 sleep。
+    states: Mutex<HashMap<String, TokenBucket>>,
 }
 
 impl RateLimiter {
@@ -70,6 +74,9 @@ impl RateLimiter {
     }
 
     /// 按每分钟请求数限流；`per_minute <= 0` 表示不限。
+    ///
+    /// 锁内只做纯计算拿到等待时长后立即放锁，等待在锁外用 `select!(sleep, cancel)` 完成；
+    /// 桶速率随设置热更新（per_minute 变化时重建容量/速率）。
     pub async fn take(
         &self,
         key: &str,
@@ -80,11 +87,35 @@ impl RateLimiter {
             return true;
         }
         let rate = per_minute as f64 / 60.0;
-        let mut states = self.states.lock().await;
-        let bucket = states
-            .entry(key.to_string())
-            .or_insert_with(|| TokenBucket::new(rate, rate.max(1.0)));
-        bucket.acquire_async(cancel).await
+        loop {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            let wait = {
+                let mut states = match self.states.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let bucket = states
+                    .entry(key.to_string())
+                    .or_insert_with(|| TokenBucket::new(rate, rate.max(1.0)));
+                if (bucket.rate - rate).abs() > f64::EPSILON {
+                    bucket.rate = rate;
+                    bucket.capacity = rate.max(1.0);
+                    bucket.tokens = bucket.tokens.min(bucket.capacity);
+                }
+                bucket.acquire(Instant::now())
+            };
+            match wait {
+                None => return true,
+                Some(wait) => {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return false,
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -132,5 +163,35 @@ mod tests {
         });
         assert!(limiter.take("k", 60, &cancel).await);
         assert!(!limiter.take("k", 60, &cancel).await);
+    }
+
+    #[tokio::test]
+    async fn slow_bucket_does_not_block_other_keys() {
+        let limiter = std::sync::Arc::new(RateLimiter::new());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        // 独占 k1 的全部令牌（1 次/分钟）
+        assert!(limiter.take("k1", 1, &cancel).await);
+        // k1 第二次要等 ~60s：放到后台任务里阻塞
+        let limiter_clone = limiter.clone();
+        let cancel_clone = cancel.clone();
+        let waiting = tokio::spawn(async move {
+            limiter_clone.take("k1", 1, &cancel_clone).await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // 其它 key 立即拿到令牌，不被 k1 的等待卡住
+        let started = Instant::now();
+        assert!(limiter.take("k2", 60, &cancel).await);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        cancel.cancel();
+        assert!(!waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn rate_update_takes_effect() {
+        let limiter = RateLimiter::new();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        // 先以极低速率拿空令牌，再调高速率应立即放行
+        assert!(limiter.take("k", 1, &cancel).await);
+        assert!(limiter.take("k", 6000, &cancel).await);
     }
 }

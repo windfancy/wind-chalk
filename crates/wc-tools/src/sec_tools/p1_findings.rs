@@ -8,7 +8,8 @@ use crate::risk::RiskLevel;
 use crate::scope::ToolContext;
 use crate::sec_tools::core::invoke_async;
 
-const VERIFICATION_STATUSES: &[&str] = &["unverified", "needs_retest", "verified", "false_positive"];
+/// 模型侧只能申请的状态（verified / false_positive 只能由 approver 内部路径或人工核验落库）。
+const VERIFICATION_STATUSES: &[&str] = &["unverified", "needs_retest"];
 const POE_LEVELS: &[&str] = &["poc", "exploit", "confirmed"];
 
 fn schema(properties: Value, required: &[&str]) -> Value {
@@ -48,7 +49,8 @@ impl Tool for FindingRecordTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "finding_record".into(),
-            description: "登记一条共享数据/漏洞发现，并可绑定证据 ID 与 POE 等级（进入审批工作台）。".into(),
+            description:
+                "登记一条共享数据/漏洞发现，并可绑定证据 ID 与 POE 等级（进入审批工作台）。".into(),
             parameters: schema(
                 json!({
                     "content": { "type": "string", "description": "发现正文（含触发条件、影响与证据说明）" },
@@ -111,11 +113,11 @@ impl Tool for FindingUpdateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "finding_update".into(),
-            description: "更新审批工作台里某条 finding 的验证状态、POE、说明或证据绑定。".into(),
+            description: "更新审批工作台里某条 finding 的验证备注、POE 或证据绑定（模型只能申请 unverified / needs_retest；verified 由自动审核或人工核验给出，模型不能自证）。".into(),
             parameters: schema(
                 json!({
                     "id": { "type": "string", "description": "board_findings 行 ID" },
-                    "verification_status": { "type": "string", "description": "unverified / needs_retest / verified / false_positive" },
+                    "verification_status": { "type": "string", "enum": ["unverified", "needs_retest"], "description": "unverified / needs_retest（verified / false_positive 由自动审核或人工核验完成，模型不可设置）" },
                     "poe_level": { "type": "string", "description": "poc / exploit / confirmed" },
                     "verification_note": { "type": "string" },
                     "evidence_ids": { "type": "array", "items": {"type": "string"} }
@@ -212,7 +214,10 @@ mod tests {
             .await;
         assert_eq!(bad.status, ToolStatus::Failed);
         let ok = FindingRecordTool
-            .call(&ctx, json!({"content": "发现 XSS", "poe": "poc", "evidence_ids": ["ev_1"]}))
+            .call(
+                &ctx,
+                json!({"content": "发现 XSS", "poe": "poc", "evidence_ids": ["ev_1"]}),
+            )
             .await;
         assert!(ok.is_ok(), "{}", ok.output);
         assert_eq!(env.calls.lock().unwrap().len(), 1);

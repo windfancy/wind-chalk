@@ -5,6 +5,7 @@
 
 const SECRET_MARKERS: &[&str] = &[
     "bearer ",
+    "basic ",
     "authorization:",
     "authorization=",
     "x-api-key",
@@ -19,7 +20,9 @@ const SECRET_MARKERS: &[&str] = &[
     "set-cookie",
 ];
 
-const SECRET_PREFIXES: &[&str] = &["sk-", "sk_", "ghp_", "xoxb-", "AKIA"];
+const SECRET_PREFIXES: &[&str] = &[
+    "sk-", "sk_", "ghp_", "gho_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA",
+];
 
 /// 把文本里看起来像凭据的片段替换成 `***`。
 ///
@@ -42,7 +45,9 @@ pub fn scrub_secrets(text: &str) -> String {
 
 fn scrub_line(line: &str) -> String {
     let scrubbed = scrub_markers(line);
-    scrub_prefixes(&scrubbed)
+    let scrubbed = scrub_scheme_tokens(&scrubbed);
+    let scrubbed = scrub_prefixes(&scrubbed);
+    scrub_jwts(&scrubbed)
 }
 
 /// 认证方案词（`Bearer` 等）：其后紧跟的才是秘密，不要把方案词本身抹掉。
@@ -53,7 +58,24 @@ fn is_auth_scheme(value: &str) -> bool {
     )
 }
 
+/// 跳过空白取下一个 token 的起止（返回 `(start, len)` 相对原串偏移）。
+fn next_token(rest: &str) -> Option<(usize, usize)> {
+    let bytes = rest.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'"' | b'\'') {
+        index += 1;
+    }
+    if index >= bytes.len() {
+        return None;
+    }
+    let len = value_len(&rest[index..]);
+    if len == 0 { None } else { Some((index, len)) }
+}
+
 /// 对每个「关键字 + 分隔符」把后面的取值抹掉，直到下一个空白/引号/逗号。
+///
+/// 取值是认证方案词（`Bearer`/`Basic` 等）时，**原子消费**「方案词 + 紧随其后的 token」：
+/// 只抹方案词后面的真正凭据，并跳过已处理片段，不依赖后续 marker 再次命中。
 fn scrub_markers(line: &str) -> String {
     let mut result = line.to_string();
     let mut search_from = 0usize;
@@ -79,12 +101,61 @@ fn scrub_markers(line: &str) -> String {
         }
         let value = &result[value_start_at..value_start_at + value_len];
         if is_auth_scheme(value) {
-            // 跳过方案词，让 `bearer <token>` 这类标记接着抹真正的秘密。
-            search_from = value_start_at + value_len;
+            // `Bearer <secret>`：方案词保留，抹掉紧跟的凭据 token。
+            let after_scheme = value_start_at + value_len;
+            if let Some((token_offset, token_len)) = next_token(&result[after_scheme..]) {
+                let token_at = after_scheme + token_offset;
+                result.replace_range(token_at..token_at + token_len, "***");
+                search_from = token_at + 3;
+            } else {
+                search_from = after_scheme;
+            }
             continue;
         }
         result.replace_range(value_start_at..value_start_at + value_len, "***");
         search_from = value_start_at + 3;
+    }
+    result
+}
+
+/// 兜底扫描独立出现的 `bearer <token>` / `basic <token>` 片段（大小写不敏感）。
+fn scrub_scheme_tokens(line: &str) -> String {
+    let mut result = line.to_string();
+    let mut from = 0usize;
+    loop {
+        let lowered = result.to_ascii_lowercase();
+        if from >= lowered.len() {
+            break;
+        }
+        let mut hit: Option<usize> = None;
+        for scheme in ["bearer ", "basic "] {
+            if let Some(offset) = lowered[from..].find(scheme) {
+                let at = from + offset;
+                let boundary = at == 0
+                    || !result[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+                if boundary && hit.is_none_or(|best| at < best) {
+                    hit = Some(at);
+                }
+            }
+        }
+        let Some(at) = hit else { break };
+        let scheme_len = if lowered[at..].starts_with("bearer ") { 7 } else { 6 };
+        let after = at + scheme_len;
+        match next_token(&result[after..]) {
+            Some((offset, len)) => {
+                let token_at = after + offset;
+                if &result[token_at..token_at + len] == "***" {
+                    from = token_at + len;
+                    continue;
+                }
+                result.replace_range(token_at..token_at + len, "***");
+                from = token_at + 3;
+            }
+            None => from = after,
+        }
     }
     result
 }
@@ -169,6 +240,40 @@ fn scrub_prefixes(line: &str) -> String {
     result
 }
 
+/// JWT 三段式（`eyJ...\.eyJ...`）裸 token：无论有没有关键字都抹掉。
+fn scrub_jwts(line: &str) -> String {
+    let mut result = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find("eyJ") {
+        let at_boundary = at == 0
+            || !rest[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        if !at_boundary {
+            result.push_str(&rest[..at + 3]);
+            rest = &rest[at + 3..];
+            continue;
+        }
+        let len = rest[at..]
+            .char_indices()
+            .find(|(_, ch)| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')))
+            .map(|(index, _)| index)
+            .unwrap_or(rest.len() - at);
+        let token = &rest[at..at + len];
+        if token.matches('.').count() >= 2 && token.len() >= 24 {
+            result.push_str(&rest[..at]);
+            result.push_str("***");
+            rest = &rest[at + len..];
+        } else {
+            result.push_str(&rest[..at + 3]);
+            rest = &rest[at + 3..];
+        }
+    }
+    result.push_str(rest);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +322,35 @@ mod tests {
     #[test]
     fn empty_input_is_empty() {
         assert_eq!(scrub_secrets(""), "");
+    }
+
+    #[test]
+    fn bearer_and_basic_tokens_scrubbed_even_without_known_prefix() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let scrubbed = scrub_secrets(&format!("Authorization: Bearer {jwt}"));
+        assert!(!scrubbed.contains(jwt), "{scrubbed}");
+        assert!(!scrubbed.contains("eyJhbGci"), "{scrubbed}");
+        assert!(scrubbed.starts_with("Authorization: Bearer"), "{scrubbed}");
+
+        let scrubbed = scrub_secrets("Authorization: Basic dXNlcjpwYXNzd29yZA==");
+        assert!(!scrubbed.contains("dXNlcjpwYXNzd29yZA"), "{scrubbed}");
+
+        let scrubbed = scrub_secrets("authorization: bearer tok_12345");
+        assert!(!scrubbed.contains("tok_12345"), "{scrubbed}");
+
+        let scrubbed = scrub_secrets(r#"{"authorization":"Bearer tok_abc"}"#);
+        assert!(!scrubbed.contains("tok_abc"), "{scrubbed}");
+
+        let scrubbed = scrub_secrets("Authorization: Bearer gho_abcdefghijklmnop");
+        assert!(!scrubbed.contains("gho_abcdefghijklmnop"), "{scrubbed}");
+    }
+
+    #[test]
+    fn consecutive_scheme_headers_scrub_both() {
+        let text = "Authorization: Bearer tok_one\nProxy: Basic dXNlcjpwYXNz\nX-API-Key: plain-secret-value";
+        let scrubbed = scrub_secrets(text);
+        assert!(!scrubbed.contains("tok_one"), "{scrubbed}");
+        assert!(!scrubbed.contains("dXNlcjpwYXNz"), "{scrubbed}");
+        assert!(!scrubbed.contains("plain-secret-value"), "{scrubbed}");
     }
 }

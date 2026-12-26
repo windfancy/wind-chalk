@@ -166,10 +166,19 @@ pub async fn list_questions(
             )
         })
         .unwrap_or_else(|_| std::time::Duration::from_secs(1800));
+    let db_pending: std::collections::HashSet<String> = state
+        .store
+        .list_pending_questions(session_filter)
+        .await
+        .map_err(HttpError::from)?
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
     let items: Vec<Value> = state
         .questions
         .list_pending(session_filter, timeout)
         .into_iter()
+        .filter(|pending| db_pending.contains(&pending.request.question_id))
         .map(|pending| {
             json!({
                 "question_id": pending.request.question_id,
@@ -215,3 +224,10 @@ pub async fn answer_question(
 }
 
 // ---------------------------------------------------------------- 记忆 L1–L3（M5）
+
+/// `GET /api/approvals/approver`：approver 角色与模型自动审批配置摘要（审批工作台展示）。
+pub async fn get_approver_status(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, HttpError> {
+    Ok(Json(crate::approver::approver_status(&state).await))
+}

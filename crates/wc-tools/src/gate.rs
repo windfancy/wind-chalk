@@ -108,11 +108,41 @@ pub struct ApprovalRequest {
     pub scope_key: String,
 }
 
+/// 一次审批的完整结果（含审计来源，供 runner 落 `approval_decisions`）。
+///
+/// `decided_by`：`human` / `model` / `turbo` / `rule` / `system` / `timeout`；
+/// `details` 为模型审批/核验的结构化输出（`{decision, reason, confidence, evidence_refs}`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalResolution {
+    pub decision: ApprovalDecision,
+    pub decided_by: String,
+    pub reason: Option<String>,
+    pub details: Option<Value>,
+}
+
+impl ApprovalResolution {
+    pub fn human(decision: ApprovalDecision) -> Self {
+        Self {
+            decision,
+            decided_by: "human".to_string(),
+            reason: None,
+            details: None,
+        }
+    }
+}
+
 /// 审批处理器：由宿主（服务层）实现——挂起等待前端决定或超时拒绝。
 #[async_trait]
 pub trait ApprovalHandler: Send + Sync {
     /// 请求审批。**实现方负责超时**（返回 `Deny` 即可）。
     async fn decide(&self, request: ApprovalRequest) -> ApprovalDecision;
+
+    /// 带审计来源的审批入口（默认等价于 `decide` + `human`）。
+    ///
+    /// 宿主若接入模型自动审批/规则引擎，覆盖此方法返回真实 `decided_by` 与结构化 `details`。
+    async fn decide_resolved(&self, request: ApprovalRequest) -> ApprovalResolution {
+        ApprovalResolution::human(self.decide(request).await)
+    }
 }
 
 /// 不做任何等待、一律拒绝的处理器（测试与「无人值守」默认）。
@@ -301,6 +331,8 @@ impl CompiledRule {
 #[derive(Debug, Default)]
 pub struct Gate {
     config: GateConfig,
+    /// 运行期可热更新的目标范围（`scope_add` 直接写这里，Gate 与 ToolEnv 共享同一份）。
+    target_scope: crate::target::SharedTargetScope,
     deny: Vec<CompiledRule>,
     approve: Vec<CompiledRule>,
     grants: Mutex<HashSet<(String, String)>>,
@@ -319,8 +351,10 @@ impl Gate {
             .iter()
             .map(CompiledRule::compile)
             .collect();
+        let target_scope = std::sync::Arc::new(std::sync::RwLock::new(config.target_scope.clone()));
         Self {
             config,
+            target_scope,
             deny,
             approve,
             grants: Mutex::new(HashSet::new()),
@@ -330,6 +364,11 @@ impl Gate {
     /// 当前配置。
     pub fn config(&self) -> &GateConfig {
         &self.config
+    }
+
+    /// 共享目标范围句柄（ToolEnv 扩容时写同一份，Gate 立即生效）。
+    pub fn target_scope_handle(&self) -> crate::target::SharedTargetScope {
+        self.target_scope.clone()
     }
 
     /// 按固定顺序求值（用给定 workdir 算会话授权键）。
@@ -373,11 +412,12 @@ impl Gate {
             };
         }
         // 1.5 目标范围（target scope）：范围外目标先于会话授权/逐工具放行，避免被 AllowSession 绕过
-        if !self.config.target_scope.is_empty() {
-            let outside = self
-                .config
-                .target_scope
-                .out_of_scope_endpoints_for_tool(tool, args);
+        let target_scope = self
+            .target_scope
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !target_scope.is_empty() {
+            let outside = target_scope.out_of_scope_endpoints_for_tool(tool, args);
             if !outside.is_empty() {
                 let list = outside.join(", ");
                 return match self.config.target_scope_mode {
@@ -556,7 +596,10 @@ pub fn scope_key(tool: &str, args: &Value, workdir: &str) -> String {
                 format!("{tool}@{workdir}")
             }
         }
-        other => other.to_string(),
+        other => match crate::target::scope_identity(args) {
+            Some(identity) => format!("{other}:{identity}"),
+            None => other.to_string(),
+        },
     }
 }
 

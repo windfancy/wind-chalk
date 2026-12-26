@@ -17,6 +17,8 @@ pub struct UsageRecord {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
+    #[serde(default)]
+    pub cache_creation_tokens: i64,
     pub cost_usd: Option<f64>,
     pub price_version: Option<String>,
     /// `ok` / `fallback` / `error`。
@@ -26,7 +28,7 @@ pub struct UsageRecord {
 
 impl UsageRecord {
     pub fn total_tokens(&self) -> i64 {
-        self.input_tokens + self.output_tokens
+        self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_creation_tokens
     }
 }
 
@@ -39,13 +41,14 @@ pub struct UsageSummaryRow {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
     pub cost_usd: f64,
 }
 
 impl UsageSummaryRow {
     /// 该行的 token 总量。
     pub fn total_tokens(&self) -> i64 {
-        self.input_tokens + self.output_tokens
+        self.input_tokens + self.output_tokens + self.cache_read_tokens + self.cache_creation_tokens
     }
 }
 
@@ -57,9 +60,9 @@ impl SqliteStore {
             .run(move |conn| {
                 conn.execute(
                     "INSERT INTO usage_ledger(session_id, run_id, role, profile_id, model, input_tokens,
-                                              output_tokens, cache_read_tokens, cost_usd, price_version,
-                                              status, is_local, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                              output_tokens, cache_read_tokens, cache_creation_tokens,
+                                              cost_usd, price_version, status, is_local, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         record.session_id,
                         record.run_id,
@@ -69,6 +72,7 @@ impl SqliteStore {
                         record.input_tokens,
                         record.output_tokens,
                         record.cache_read_tokens,
+                        record.cache_creation_tokens,
                         record.cost_usd,
                         record.price_version,
                         record.status,
@@ -94,7 +98,7 @@ impl SqliteStore {
                 let mut sql = String::from(
                     "SELECT role, is_local, COUNT(*), COALESCE(SUM(input_tokens),0),
                             COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0),
-                            COALESCE(SUM(cost_usd),0.0)
+                            COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(cost_usd),0.0)
                      FROM usage_ledger WHERE 1=1",
                 );
                 let mut values: Vec<rusqlite::types::Value> = Vec::new();
@@ -120,7 +124,8 @@ impl SqliteStore {
                         input_tokens: row.get(3)?,
                         output_tokens: row.get(4)?,
                         cache_read_tokens: row.get(5)?,
-                        cost_usd: row.get(6)?,
+                        cache_creation_tokens: row.get(6)?,
+                        cost_usd: row.get(7)?,
                     })
                 })?;
                 let mut summary = Vec::new();
@@ -138,8 +143,13 @@ impl SqliteStore {
         self.db()
             .run(move |conn| {
                 let total: i64 = conn.query_row(
-                    "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage_ledger
-                     WHERE session_id = ?1 OR session_id IN (SELECT id FROM sessions WHERE parent_session_id = ?1)",
+                    "WITH RECURSIVE tree(id) AS (
+                         SELECT id FROM sessions WHERE id = ?1
+                         UNION ALL
+                         SELECT s.id FROM sessions s JOIN tree t ON s.parent_session_id = t.id
+                     )
+                     SELECT COALESCE(SUM(input_tokens + output_tokens + COALESCE(cache_read_tokens,0) + COALESCE(cache_creation_tokens,0)), 0)
+                     FROM usage_ledger WHERE session_id IN (SELECT id FROM tree) OR session_id = ?1",
                     params![session_id],
                     |row| row.get(0),
                 )?;
@@ -154,7 +164,8 @@ impl SqliteStore {
         self.db()
             .run(move |conn| {
                 let total: i64 = conn.query_row(
-                    "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM usage_ledger WHERE run_id = ?1",
+                    "SELECT COALESCE(SUM(input_tokens + output_tokens + COALESCE(cache_read_tokens,0) + COALESCE(cache_creation_tokens,0)), 0)
+                     FROM usage_ledger WHERE run_id = ?1",
                     params![run_id],
                     |row| row.get(0),
                 )?;
@@ -212,6 +223,7 @@ mod tests {
             input_tokens: input,
             output_tokens: output,
             cache_read_tokens: 0,
+            cache_creation_tokens: 0,
             cost_usd: if is_local { Some(0.0) } else { Some(0.5) },
             price_version: None,
             status: "ok".into(),

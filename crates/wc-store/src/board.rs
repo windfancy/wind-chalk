@@ -1,12 +1,33 @@
 //! 任务白板（`board_tasks`）与关键情报共享（`board_findings`）。
 //!
 //! 任务状态：`pending`（待下发）→ `dispatched`（已下发）→ `in_progress`（进行中）
-//! → `review`（待验收）→ `done`（验收通过）/ `rejected`（驳回）/ `failed`（失败）。
+//! → `done`（执行完成）/ `failed`（失败）/ `skipped`（已跳过）。
 
 use rusqlite::{Row, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{Result, SqliteStore};
+use crate::{Result, SqliteStore, StoreError};
+
+/// 任务白板状态集合（`done` = 执行完成，不等同漏洞审核通过）。
+pub const BOARD_TASK_STATUSES: [&str; 6] = [
+    "pending",
+    "dispatched",
+    "in_progress",
+    "done",
+    "failed",
+    "skipped",
+];
+
+fn validate_task_status(status: &str) -> Result<()> {
+    if BOARD_TASK_STATUSES.contains(&status) {
+        Ok(())
+    } else {
+        Err(StoreError::Invalid(format!(
+            "非法任务状态: {status}（允许 {}）",
+            BOARD_TASK_STATUSES.join("/")
+        )))
+    }
+}
 
 /// 任务白板上的一条任务。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -69,6 +90,7 @@ pub struct BoardFinding {
     pub kind: String,
     pub content: String,
     pub source: Option<String>,
+    pub fix_status: Option<String>,
     pub created_at: String,
 }
 
@@ -114,12 +136,13 @@ fn finding_from_row(row: &Row<'_>) -> rusqlite::Result<BoardFinding> {
         kind: row.get(4)?,
         content: row.get(5)?,
         source: row.get(6)?,
-        created_at: row.get(7)?,
+        fix_status: row.get(7)?,
+        created_at: row.get(8)?,
     })
 }
 
 const TASK_COLUMNS: &str = "id, session_id, run_id, plan_node_key, title, description, acceptance, status, owner, priority, result_summary, review_note, created_by, created_at, updated_at, position";
-const FINDING_COLUMNS: &str = "id, session_id, run_id, task_id, kind, content, source, created_at";
+const FINDING_COLUMNS: &str = "id, session_id, run_id, task_id, kind, content, source, fix_status, created_at";
 
 impl SqliteStore {
     /// 列出会话的任务白板（按 position, 创建时间）。
@@ -161,6 +184,10 @@ impl SqliteStore {
             .filter(|status| !status.trim().is_empty())
             .unwrap_or_else(|| "pending".to_string());
         let title = input.title.trim().to_string();
+        if title.is_empty() {
+            return Err(StoreError::Invalid("任务标题不能为空".into()));
+        }
+        validate_task_status(&status)?;
         self.db()
             .run(move |conn| {
                 let next: i64 = conn.query_row(
@@ -205,6 +232,14 @@ impl SqliteStore {
     ) -> Result<Option<BoardTask>> {
         let id = id.to_string();
         let now = wc_core::clock::now_rfc3339();
+        if let Some(title) = &patch.title
+            && title.trim().is_empty()
+        {
+            return Err(StoreError::Invalid("任务标题不能为空".into()));
+        }
+        if let Some(status) = &patch.status {
+            validate_task_status(status.trim())?;
+        }
         self.db()
             .run(move |conn| {
                 let mut stmt = conn.prepare(&format!(
@@ -300,6 +335,11 @@ impl SqliteStore {
         let acceptance = acceptance.map(str::to_string);
         let owner = owner.map(str::to_string);
         let status = status.to_string();
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            return Err(StoreError::Invalid("任务标题不能为空".into()));
+        }
+        validate_task_status(&status)?;
         let now = wc_core::clock::now_rfc3339();
         self.db()
             .run(move |conn| {
@@ -309,13 +349,14 @@ impl SqliteStore {
                 let mut rows = stmt.query_map(params![session_id, plan_node_key], task_from_row)?;
                 if let Some(mut task) = rows.next().transpose()? {
                     conn.execute(
-                        "UPDATE board_tasks SET run_id = ?2, title = ?3, description = ?4, acceptance = ?5, owner = ?6, position = ?7, updated_at = ?8 WHERE id = ?1",
+                        "UPDATE board_tasks SET run_id = ?2, title = ?3, description = ?4, acceptance = ?5, status = ?6, owner = ?7, position = ?8, updated_at = ?9 WHERE id = ?1",
                         params![
                             task.id,
                             run_id,
                             title,
                             description,
                             acceptance,
+                            status,
                             owner,
                             position,
                             now,
@@ -325,6 +366,7 @@ impl SqliteStore {
                     task.title = title;
                     task.description = description;
                     task.acceptance = acceptance;
+                    task.status = status;
                     task.owner = owner;
                     task.position = position;
                     task.updated_at = now;
@@ -367,20 +409,19 @@ impl SqliteStore {
         status: &str,
         result_summary: Option<&str>,
         review_note: Option<&str>,
-        force_status: Option<&str>,
     ) -> Result<()> {
         let session_id = session_id.to_string();
         let plan_node_key = plan_node_key.to_string();
         let status = status.to_string();
+        validate_task_status(&status)?;
         let result_summary = result_summary.map(str::to_string);
         let review_note = review_note.map(str::to_string);
-        let force_status = force_status.map(str::to_string);
         let now = wc_core::clock::now_rfc3339();
         self.db()
             .run(move |conn| {
                 conn.execute(
-                    "UPDATE board_tasks SET status = COALESCE(?3, ?4), result_summary = COALESCE(?5, result_summary), review_note = COALESCE(?6, review_note), updated_at = ?7 WHERE session_id = ?1 AND plan_node_key = ?2",
-                    params![session_id, plan_node_key, force_status, status, result_summary, review_note, now],
+                    "UPDATE board_tasks SET status = ?3, result_summary = COALESCE(?4, result_summary), review_note = COALESCE(?5, review_note), updated_at = ?6 WHERE session_id = ?1 AND plan_node_key = ?2",
+                    params![session_id, plan_node_key, status, result_summary, review_note, now],
                 )?;
                 Ok(())
             })

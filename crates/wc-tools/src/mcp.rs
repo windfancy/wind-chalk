@@ -220,6 +220,9 @@ pub struct McpToolInfo {
 
 struct Transport {
     child: Option<Child>,
+    /// Windows Job Object：Drop 时随句柄关闭一并杀掉整棵子进程树。
+    #[cfg(windows)]
+    job: Option<crate::tools::job_object::JobGuard>,
     writer: Option<Box<dyn AsyncWrite + Unpin + Send>>,
     reader: Option<BufReader<Box<dyn AsyncRead + Unpin + Send>>>,
     next_id: u64,
@@ -228,6 +231,10 @@ struct Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
         if let Some(child) = &mut self.child {
             let _ = child.start_kill();
         }
@@ -603,11 +610,17 @@ impl McpClient {
         writer: impl AsyncWrite + Unpin + Send + 'static,
         child: Option<Child>,
     ) -> Self {
+        #[cfg(windows)]
+        let job = child
+            .as_ref()
+            .and_then(crate::tools::job_object::JobGuard::attach);
         Self {
             server: server.into(),
             risk,
             transport: Mutex::new(Transport {
                 child,
+                #[cfg(windows)]
+                job,
                 writer: Some(Box::new(writer)),
                 reader: Some(BufReader::new(Box::new(reader))),
                 next_id: 0,
@@ -623,6 +636,8 @@ impl McpClient {
             risk,
             transport: Mutex::new(Transport {
                 child: None,
+                #[cfg(windows)]
+                job: None,
                 writer: None,
                 reader: None,
                 next_id: 0,
@@ -739,33 +754,52 @@ impl McpClient {
     }
 
     /// `tools/list`（不写回 self，由调用方持有）。
+    ///
+    /// 处理 `nextCursor` 分页循环拉全（最多 50 页防恶意死循环），按工具名去重。
     pub async fn fetch_tools(&self) -> Result<Vec<McpToolInfo>, String> {
-        let result = self.request("tools/list", json!({})).await?;
-        let items = result
-            .get("tools")
-            .and_then(|tools| tools.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mut tools = Vec::new();
-        for item in items {
-            let Some(name) = item.get("name").and_then(|name| name.as_str()) else {
-                continue;
+        const MAX_PAGES: usize = 50;
+        let mut tools: Vec<McpToolInfo> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut cursor: Option<String> = None;
+        for _page in 0..MAX_PAGES {
+            let params = match &cursor {
+                Some(cursor) => json!({ "cursor": cursor }),
+                None => json!({}),
             };
-            if name.is_empty() {
-                continue;
+            let result = self.request("tools/list", params).await?;
+            let items = result
+                .get("tools")
+                .and_then(|tools| tools.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for item in items {
+                let Some(name) = item.get("name").and_then(|name| name.as_str()) else {
+                    continue;
+                };
+                if name.is_empty() || !seen.insert(name.to_string()) {
+                    continue;
+                }
+                tools.push(McpToolInfo {
+                    name: name.to_string(),
+                    description: item
+                        .get("description")
+                        .and_then(|text| text.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    input_schema: item
+                        .get("inputSchema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+                });
             }
-            tools.push(McpToolInfo {
-                name: name.to_string(),
-                description: item
-                    .get("description")
-                    .and_then(|text| text.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                input_schema: item
-                    .get("inputSchema")
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
-            });
+            match result
+                .get("nextCursor")
+                .and_then(|value| value.as_str())
+                .filter(|text| !text.is_empty())
+            {
+                Some(next) => cursor = Some(next.to_string()),
+                None => break,
+            }
         }
         Ok(tools)
     }
