@@ -35,11 +35,12 @@
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /api/sessions?limit=` | 会话列表（含 `running` / `cwd_trusted` / `has_project_config`） |
-| `POST /api/sessions` | 建会话：`{title?, cwd?}` |
+| `POST /api/sessions` | 建会话：`{title?, cwd?, workspace_id?, asset_group_ids?}`；`workspace_id` 绑定已登记工作空间（cwd 必须等于工作空间根目录），`asset_group_ids` 初始绑定资产组（授权组内资产；组不存在 400） |
 | `GET /api/sessions/{id}` | 会话详情（含 `spent_tokens` / `budget_tokens`） |
 | `PATCH /api/sessions/{id}` | 重命名 / 改工作目录：`{title?, cwd?}`（`cwd` 空串清空→默认；不存在目录 → 400） |
 | `DELETE /api/sessions/{id}` | 删会话（取消运行、清挂起审批/提问、丢会话审批门） |
-| `GET /api/sessions/{id}/messages?limit=` | 消息列表 |
+| `GET /api/sessions/{id}/messages?limit=` | 消息列表（含运行结束落库的 `content.kind="run_report"` 完成报告卡片） |
+| `POST /api/sessions/{id}/report` | 历史会话补生成完成报告（确定性汇总已落库事实/任务/证据，不额外调用 LLM），落库 assistant 消息并发布 `system.report` |
 | `POST /api/sessions/{id}/messages` | 发消息并启动运行：`{content, attachments?: [id]}`（有附件时 `content` 可为空）；运行中返回 409 `E_ACTIVE_RUN` |
 | `POST /api/sessions/{id}/cancel` | 取消活动运行 |
 | `POST /api/sessions/{id}/steer` / `followup` | 插话 / 排队跟进：`{content}` |
@@ -48,7 +49,7 @@
 | `GET /api/sessions/{id}/events` | SSE：通道事件（`id` = seq，支持 `Last-Event-ID`）+ 流式增量 |
 | `GET /api/channel/search?q=&session_id=&limit=` | 通道消息 LIKE 检索（payload/kind/actor） |
 | `GET /api/runs/{id}` | 运行详情 |
-| `GET /api/runs/{id}/replay` | 运行回放：`{run, channel, tool_calls, evidence_ids, evaluations}` |
+| `GET /api/runs/{id}/replay` | 运行回放：`{run, channel, tool_calls, evidence_ids}` |
 | `GET /api/sessions/{id}/roles` | 会话级角色覆盖列表（`{overrides: [{role, profile}]}`） |
 | `PUT /api/sessions/{id}/roles` | 设置/清除会话级角色覆盖：`{bindings: [{role, profile: "名字"|null}]}`（`null` 清除，回退全局绑定；未知角色/不存在或停用的 profile → 400） |
 | `POST /api/sessions/{id}/compact` | 手动触发一次上下文压缩（调试）；未绑定 compactor 角色 → 400（`field=role`）；结果写入 `context_compactions` 并记用量 |
@@ -104,16 +105,16 @@
 | `POST /api/cli-tools/probe` | `{command, args?}`：跑 `<command> --help`/`-h`（兼容输出后不退出进程、clap/Go flag 格式、子命令型工具）：返回 `name/description/risk/flags/help_preview`、**`args_template`**（如 `dir --wordlist {{wordlist}} --url {{url}}`）、**`params`** JSON schema、`subcommands`（已探测子命令各自的模板与 schema）、`available_subcommands`（全部子命令，供前端按需探测）；传 `args: [子命令]` 时直接探测该子命令 |
 | `POST /api/fs/pick` | `{kind: dir|file|save, title?, default_name?}`：在服务端弹出操作系统原生对话框选路径；返回 `{path, cancelled}`（无桌面环境时 400，前端回退页内浏览） |
 | `POST /api/db/migrate` | `{path}`：把当前 SQLite 快照复制到新路径（`VACUUM INTO`，不覆盖已存在文件）+ 写入 `config.json` 的 `db_path`；返回 `{path, bytes, config_updated, restart_required}`（重启后生效） |
-| `GET /api/sessions/{id}/board` | 任务白板 + 多智能体监测：`{tasks, findings, subagents, agents, tools, run, stats}`（`tools` 为执行器可见的已启用工具列表，CLI 工具附 `command/args/params`；`findings.kind` 自动包含 `result_summary`、`document`、`execution_error`、`verification`、`problem`，另有手工/智能体共享的 `insight/risk/decision/fact`） |
-| `POST /api/sessions/{id}/subagents` | 人工派生子代理：`{title, instruction, task_id?, acceptance?, role?, max_turns?}` → `{subagent}`（独立子会话 + 独立运行，共享 cwd/白板/情报；受 `subagents.max_depth/max_per_session` 约束） |
+| `GET /api/sessions/{id}/board` | 任务白板 + 多智能体监测：`{tasks, findings, facts, assets, coverage, subagents, agents, tools, run, stats}`（`tools` 为执行器可见的已启用工具列表，CLI 工具附 `command/args/params`；`findings.kind` 自动包含 `result_summary`、`document`、`execution_error`、`verification`、`problem`，另有手工/智能体共享的 `insight/risk/decision/fact`；0.3.3 起 `facts` 为探索事实、`assets` 供表单点选锚定、`coverage` 为覆盖摘要；0.3.5 起 `assets` 仅含**会话授权资产**（绑定资产组并集 ∪ 本会话发现），`coverage` 按授权资产统计） |
+| `POST /api/sessions/{id}/subagents` | 人工派生子代理：`{title, instruction, task_id?, acceptance?, role?, max_turns?}` → `{subagent}`（独立子会话 + 独立运行，共享 cwd/白板/情报；受 `subagents.max_depth/max_per_session` 约束；`acceptance` 为完成标准说明） |
 | `GET /api/subagents/{id}` | 子代理详情：`{subagent, findings, messages}`（关联情报 + 子会话最近消息） |
 | `POST /api/subagents/{id}/steer` | `{message}`：向运行中子代理发送纠偏指令（写入子会话 steer 队列） |
 | `POST /api/subagents/{id}/cancel` | 取消子代理（排队中直接取消；运行中发 cancel 令牌） |
 | `GET /api/sessions/{id}/subagents/traces?q=&limit=` | 跨子代理检索执行过程（消息/内容关键字） |
-| `POST /api/sessions/{id}/tasks` | `{title, description?, acceptance?, owner?, priority?}`：人工添加白板任务（`pending`） |
-| `PATCH /api/tasks/{id}` | 任务下发 / 状态更新 / 验收：`{title?, description?, acceptance?, status?, owner?, result_summary?, review_note?}`（`done/rejected` 需任务处于 `review`/`in_progress`/`dispatched`） |
+| `POST /api/sessions/{id}/tasks` | `{title, description?, acceptance?, owner?, priority?}`：人工添加白板任务（`pending`；`acceptance` 为完成标准说明） |
+| `PATCH /api/tasks/{id}` | 任务下发 / 状态更新：`{title?, description?, acceptance?, status?, owner?, result_summary?, review_note?}`（状态含 `pending/dispatched/in_progress/done/failed/skipped`；`done` 仅表示执行完成，不等同漏洞审核通过） |
 | `DELETE /api/tasks/{id}` | 删除白板任务 |
-| `POST /api/sessions/{id}/findings` | `{kind?, content, task_id?}`：共享一条关键情报 |
+| `POST /api/sessions/{id}/findings` | `{kind?, content, task_id?, asset_ids?: [string], evidence_ids?: [string]}`：共享一条关键情报；`asset_ids` 需为本会话授权资产（绑定资产组的并集 ∪ 本会话发现的资产；未授权 400），写入探索图 finding 事实与锚点（响应带 `fact_id`）；开启 `approvals.model_auto_finding` 且已显式绑定 approver 时，后台自动审核（未传证据则自动关联最近工具证据），规则同 `model-review` |
 | `GET /api/cli-tools?cwd=` | CLI-tool 列表（全局 + 项目级，含 `active/trusted/source`） |
 | `POST /api/cli-tools` | `{name, command, args, description?, risk?, params?, scope?: global|project, cwd?}` |
 | `DELETE /api/cli-tools/{name}?scope=&cwd=` | 删除 |
@@ -126,12 +127,13 @@
 | `PATCH /api/notify/channels/{id}` / `DELETE /api/notify/channels/{id}` | 更新（名称/类型/URL/密钥/事件/启用）/ 删除 |
 | `POST /api/notify/channels/{id}/test` | 发一条测试通知 → `{ok, status_code, error}`（计入投递记录） |
 | `GET /api/notify/deliveries?limit=` | 最近投递记录（channel / event / ok / status_code / error） |
-| `GET /api/llm-records?session_id=&run_id=&role=&limit=` | 模型请求记录摘要列表（不含完整请求体；角色如 executor/planner/judge/memory） |
+| `GET /api/llm-records?session_id=&run_id=&role=&limit=` | 模型请求记录摘要列表（不含完整请求体；角色如 executor/planner/approver/memory） |
 | `GET /api/llm-records/{id}` | 单条完整记录：请求快照（messages/tools/参数）、响应文本、工具调用、tokens、耗时、状态 |
 | `DELETE /api/llm-records?session_id=` | 清空模型记录（带 `session_id` 只清该会话，否则全部） |
 | `PATCH /api/findings/{id}/verification` | `{status?: unverified|needs_retest|verified|false_positive, poe_level?: poc|exploit|confirmed, note?, evidence_ids?: [string], actor?}`：设置验证状态 / POE / 备注 / 证据；`verified` 需本次提供 note 或 evidence_ids，`false_positive` 需提供 note；写一条验证历史 |
-| `POST /api/findings/{id}/retest` | `{instruction?}`：创建一条 `待验收` 任务并把 finding 置为 `needs_retest`（`retest_count+1`、记录 `retest_task_id`），写验证历史 |
+| `POST /api/findings/{id}/retest` | `{instruction?}`：创建一条复核任务并把 finding 置为 `needs_retest`（`retest_count+1`、记录 `retest_task_id`），写验证历史 |
 | `GET /api/findings/{id}/verifications` | finding 的验证/重测历史（action / from→to / poe_level / note / evidence_ids / actor / task_id） |
+| `POST /api/findings/{id}/model-review` | 立即让 approver 审核 finding（只使用 finding 已绑定证据，不兜底抓证据；写 `approval_decisions`，details 带 `finding_id`/`conclusion`/`effective`/`confidence`）；响应 `{finding_id, assessment, review, applied, min_confidence}`；仅处理 `unverified`/`needs_retest`：`supports` 且 `evidence_refs` 全部有效 → `verified`（`verified_by=approver`）；`contradicts`/`insufficient` 写中文备注保持 `unverified`（`applied` 表示是否写入状态/备注） |
 | `GET /api/approvals/history?session_id=&limit=` | 审批决定审计（decision / decided_by: human·turbo·rule·system·timeout / rule_hit / reason） |
 | `GET/PUT/DELETE /api/sessions/{id}/scope` | 会话级目标范围覆盖（`{targets?: [host|*.domain|IPv4 CIDR|URL|host:port|host/path|METHODS:...]}`；GET 返回 `targets/inherited/global_targets/effective_targets/mode`；DELETE 恢复继承全局 `tools.target_scope`） |
 | `GET/POST /api/skills`、`GET/POST /api/prompt-templates` | 提示资源列表 / 写入：`{name, content, scope?, cwd?}` |
@@ -144,11 +146,26 @@
 
 | 方法与路径 | 说明 |
 | --- | --- |
-| `GET /api/sessions/{id}/plan` | 最新计划 + 节点 + 验收/压缩历史 + 重规划记录 `revisions`（0.3.1 起计划带 `scope_snapshot_json`，节点带 `intent_json`/`asset_ids`；0.3.2 起计划带 `goal_status`/`loop_count`/`goal_criteria_json`） |
+| `GET /api/sessions/{id}/plan` | 最新计划（`plan`：objective/status/revision + 节点执行状态/起止时间/attempts/intent_json/asset_ids）+ 压缩记录 `compactions`（0.4.0 净切后不再返回 evaluations/revisions） |
+| `GET /api/sessions/{id}/exploration` | 探索图视图：`facts`（fact/negative/finding）、`edges`（yields/proves/covers）、`anchors`（node/fact/finding→asset）、`findings`、`subagents` 摘要、`coverage`（按**会话授权资产**统计：`covered`/`anchored`/`tested_by`/`facts_count`/`negative_count`/`findings_count`/`traffic`/`evidence` 与未覆盖列表） |
+| `GET /api/assets?kind=&q=` | **全局资产库**（0.3.5 起与会话剥离）：`{count, assets, groups}`；每条带 `groups`（所属资产组）与 `asset_facts`；`groups` 含成员 `asset_ids` 与 `asset_count` |
+| `GET /api/asset-graph?group_ids=` | 全局资产—事实—跨会话节点/证据关系图数据（逗号分隔资产组 id 过滤，空 = 全库）：`{assets, asset_facts, anchors, facts, edges, groups, sessions}` |
+| `POST /api/assets` | `{kind, value, label?, attributes_json?, evidence_id?}`：登记全局资产（无会话归属；`kind` ∈ domain/subdomain/ip/service/endpoint/app；全库按 `(kind,value)` 去重；`ip` 值支持 IPv4 或 CIDR 网段（如 `192.168.1.0/24`，/32 规范化为单地址）；单 IP 与网段各自独立行；endpoint 只小写 scheme/host，path/query 大小写原样保留） |
+| `PATCH /api/assets/{id}` | `{label?, attributes_json?}`：改展示名 / 属性（`kind` 与 `value` 不可变，避免破坏锚点与去重键） |
+| `DELETE /api/assets/{id}` | 删除全局资产并级联清理 `asset_facts`、资产组成员、会话发现授权、全部会话的探索图锚点与边、探索事实与计划节点里的 `asset_ids` 引用 |
+| `POST /api/assets/{id}/facts` | `{fact_type, value, evidence_id?}`：追加资产事实 |
+| `DELETE /api/assets/{id}/facts/{fact_id}` | 删除一条资产事实 |
+| `GET /api/asset-groups` | 资产组列表（0.3.5）：`{count, groups:[{id,name,description,asset_ids,asset_count,created_at,updated_at}]}` |
+| `POST /api/asset-groups` | `{name, description?}`：新建资产组（名称唯一，201） |
+| `PATCH /api/asset-groups/{id}` | `{name?, description?}`：改名 / 改说明（重名 400） |
+| `DELETE /api/asset-groups/{id}` | 删除资产组（同步清理成员与会话绑定） |
+| `PUT /api/asset-groups/{id}/members` | `{asset_ids: [string]}`：全量替换组成员（资产不存在 400） |
+| `GET /api/sessions/{id}/asset-groups` | 会话绑定的资产组：`{session_id, group_ids, groups, authorized_assets_count}`（授权资产 = 绑定组并集 ∪ 本会话新发现资产） |
+| `PUT /api/sessions/{id}/asset-groups` | `{group_ids: [string]}`：全量替换会话绑定的资产组（授权来源；组不存在 400） |
 | `GET /api/sessions/{id}/evidence` | 证据列表 |
 | `GET /api/evidence/{id}/raw` | 证据原始内容 |
 | `GET /api/sessions/{id}/compactions` | 压缩记录 |
-| `POST /api/sessions/{id}/export` | 导出 zip（manifest / transcript.md / messages.json / plan.json / channel.jsonl / evaluations.json / attachments.json / reviews.json（finding 审核状态与验证记录）+ 小体积附件） |
+| `POST /api/sessions/{id}/export` | 导出 zip（manifest / transcript.md / messages.json / plan.json / channel.jsonl / attachments.json / reviews.json（finding 审核状态与验证记录）+ 小体积附件） |
 | `GET /api/exports/{name}` | 下载 `data/exports/` 下的导出包 |
 
 ## SSE 事件

@@ -130,10 +130,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-license.ps1
    （`tools.approval_timeout_seconds` / `limits.question_timeout_seconds`）读，不再硬编码 600s / 1800s；`AppState` 里不再写死超时。
 3. **`cwd_trusted` 动态计算**：`session_view` 按 `trust::is_project_trusted` + `has_project_config` 实时算（修复「新建会话总显示未信任 / 撤销后仍显示信任」），删掉 `mark_sessions_trusted`。
 4. **`max_turns` 单一来源**：删除 `RunSpec.max_turns` 与 `DEFAULT_MAX_TURNS`；计划路径 `execute_plan` 改用 `spec.budget.max_turns`，并补上预算收尾提示与 `budget_exhausted` 终态（与对话路径一致）。
-5. **judge 拿到证据正文**：`EvalContext.evidence_bodies` + `AgentStore::evidence_content`（server 适配器读证据文件、截断 8000 字）；
-   `spawn_run` 按 `judge.send_evidence_body` 注入；judge prompt 用总量 8000 / 单条 2000 字预算拼证据正文。
+5. **证据正文预算（0.4.0 后由 `review.evidence_body_chars` 控制）**：`AgentStore::evidence_content` 读取证据正文，
+   approver 审核按总预算采样证据正文（头 40% + 中 20% + 尾 40%）。
 6. **额外发现**：`delete_session` 现在一并清理 `plans/plan_nodes/evaluations/context_compactions/questions/attachments/session_role_bindings` 与本会话 L1 摘要，
-   并把证据 `ref_count` 递减；`gc_storage` 改为 `ref_count <= 0 AND created_at < cutoff`（引用计数机制真正闭环）。
+   （0.4.0 起改为 `evidence_links` 关联表：无 link 且无 finding 引用且超期的证据行与文件由 `gc_storage` 回收。）
 
 ### 未接线设置 / 端点
 7. `limits.run_timeout_minutes` → `RunSpec.run_timeout`：两个循环顶部检查墙钟，超限发 notice 并终态 `budget_exhausted`（`finalize_run_timeout`）。
@@ -172,7 +172,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-license.ps1
 
 ### 审查修复验证
 - `verify.ps1 -Quick`：全部通过（fmt / clippy `-D warnings` / **479** 测试 / 架构 / `node --check`）。
-  - 新增测试：`wc-tools gate`（坏正则 fail-closed、严格解析）、`wc-agent`（墙钟超时、大输出落证据+nonce、judge 证据正文）、
+  - 新增测试：`wc-tools gate`（坏正则 fail-closed、严格解析）、`wc-agent`（墙钟超时、大输出落证据+nonce）、
     `wc-server`（规则校验/会话角色/目录/工具开关/附件原件/压缩/记忆日期与转义、附件证据）、`wc-store`（gc 与引用计数）、`serve`（config.json web_dir）。
 - `smoke.ps1`：**96** 项全部通过（新增：catalog、PATCH 工具禁用/启用、坏规则 400、附件原件下载）。
 - `check-license.ps1` 通过。
@@ -265,7 +265,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-license.ps1
 4. **规划器任务分解 / 状态 / 验收**：
    - `planning.enabled` 默认改为 `true`；未显式绑定 planner 时用当前激活模型兜底（`has_role`，不再要求显式绑定）；
    - planner 提示重写：强制拆解 2–6 个任务节点，**每个节点必须有 acceptance**（work 可用 artifact/command/manual；check 必须可判定）；`parse_plan` 严格校验缺少验收直接拒绝（返回修复重试）；
-   - 计划节点同步到任务白板（owner=work→executor / check→judge），节点开始/通过/验收失败/最终失败时同步更新任务状态与验收说明、结果概要，并发布 `task.status` 通道事件。
+   - 计划节点同步到任务白板（owner=work→executor），节点开始/完成/失败时同步任务状态、结果概要与备注，并发布 `task.status` 通道事件。
 5. **执行器上下文注入已注册工具（CLI/MCP）路径与使用说明**：
    - 新增 `ToolManifestEntry`，把已启用 CLI-tool 的 `command`（可执行文件路径）、`args`（`{{参数}}` 模板）、`params` JSON schema、说明、风险档，以及 MCP 工具说明/参数 schema，注入执行器 system prompt 的「已注册工具的使用说明」段落，并明确要求直接按工具名调用、不要用 bash 猜路径；
    - 规划器请求也带上可用工具与 CLI/MCP 使用说明上下文（任务分解与 tool_hint 参考）；
@@ -278,14 +278,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check-license.ps1
    - `result_summary` 执行器执行结果概要（每个 work 节点结束时写入最近 assistant 结论摘要）；
    - `document` 文档摘要与路径（read / write / edit 工具调用成功后记录路径 + 字节数 + 内容摘要；验收产物 artifact 通过后记录产物路径 + 字节数 + 摘要）；
    - `execution_error` 执行错误信息（工具失败/拒绝/超时、work 节点执行出错、运行结束非正常状态）；
-   - `verification` 验证器验证结果（节点验收通过/未通过、来源 deterministic/judge、理由、验收标准）与 `problem` 存在问题（验收未通过原因）；
+   - 过程流水不再写入关键情报共享（只走通道事件）；执行结果写入 `exploration_facts`；
    - 任务白板 UI 增加对应类型标签；所有情报可通过 `task_board_list` 被后续节点/模型读取，`board_finding_add` 仍可补充手工情报。
-2. **记忆模块生效**：根因是 `extract_memory` 与 `judge` 使用了 `is_explicitly_bound` 门槛（未在角色页显式绑定 memory/judge 时整条路径被跳过）。现改为 `has_role` 兜底（未显式绑定时用当前激活模型），并把 memory 抽取调用的 token/调用统计写入用量账本（`memory::extract_and_store_with_stats` + `record_call`）。
-3. **用量信息补齐角色**：judge（人工验收判定）与 memory（运行结束记忆抽取）现在会真实调用并记入 `usage_ledger`；端点 `GET /api/usage` 可见 planner / executor / judge / memory（以及发生压缩/消化时的 compactor / digest）全部角色行。
-4. **验证**：新增 HTTP 端到端测试（动态 mock 按 system prompt 分派 planner/executor/judge/memory 回复）：
-   - 完成路径断言白板自动包含 `result_summary/document/verification` 情报、长期记忆候选落库、用量包含 planner/executor/judge/memory；
+2. **记忆模块生效**：`extract_memory` 使用 `has_role` 兜底（未显式绑定时用当前激活模型），并把 memory 抽取调用的 token/调用统计写入用量账本。
+3. **用量信息补齐角色**：memory（运行结束记忆抽取）真实调用并记入 `usage_ledger`；端点 `GET /api/usage` 可见 planner / executor / memory（以及发生压缩/消化时的 compactor / digest）全部角色行。
+4. **验证**：新增 HTTP 端到端测试（动态 mock 按 system prompt 分派 planner/executor/memory 回复）：
+   - 完成路径断言白板不混入过程流水、长期记忆候选落库、用量包含 planner/executor/memory；
    - 失败路径断言 `result_summary/verification/problem/execution_error` 情报；
-   - `evaluate` 单测更新为 judge 兜底可用 + judge 调用失败保持未验证；smoke 新增 memory/usage 端点健康检查。
+   - 人工核验/approver 失败保持未验证；smoke 新增 memory/usage 端点健康检查。
 
 ### 补充修复：`WARN 发布了未登记的通道消息 kind`（channel="context" kind="skipped"）
 

@@ -11,7 +11,7 @@
 | key | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `context.compaction.percent` | int | 80 | 触发阈值 = 模型窗口 × 百分比；plan / execution / eval 三个管理器各自套用自己的窗口 |
-| `context.compaction.keep_recent_tokens` | int | 20000 | 压缩后保留的最近上下文 token 数 |
+| `context.compaction.keep_recent_tokens` | int | 6000 | 压缩后保留的最近上下文 token 数 |
 | `context.compaction.hard_trim_percent` | int | 95 | 硬裁剪兜底百分比（摘要仍超阈值时） |
 | `context.compaction.chunk_tokens` | int | 24576 | 摘要分块大小 |
 
@@ -30,7 +30,7 @@
 | `escalation.enabled` | bool | true | 是否允许升级（false = 严格本地模式：失败就停） |
 | `escalation.target` | enum | `pause` | `pause`（暂停等人工，不默默外发）/ `cloud_executor` |
 | `escalation.tool_args_failures` | int | 3 | 工具参数连续解析失败多少次后升级（0 = 关闭） |
-| `planning.enabled` | bool | true | 运行开始让 planner 角色做任务分解（未显式绑定 planner 时用当前激活模型兜底）；每个节点必须有 `acceptance` 验收定义，计划节点同步到任务白板 |
+| `planning.enabled` | bool | true | 运行开始让 planner 角色分解为纯 work 任务节点（未显式绑定 planner 时用当前激活模型兜底）；节点终态由执行结果直接决定，计划节点同步到任务白板 |
 | `subagents.enabled` | bool | true | 子代理模式：父代理/用户可派生独立子会话并行执行（共享 cwd、任务白板、关键情报、记忆召回） |
 | `subagents.auto` | bool | true | 计划 work 节点依赖满足时自动并发派发给子代理执行（受并发/深度上限约束） |
 | `subagents.max_concurrent` | int | 3 | 单根会话同时运行的子代理并发上限（超出排队 queued） |
@@ -43,12 +43,14 @@
 | `llm.records.enabled` | bool | true | 记录每次模型请求/响应（已脱敏，可在「模型记录」页审计/排查） |
 | `llm.records.max_rows` | int | 500 | 模型请求记录最多保留条数（10–100000，超过自动删最旧） |
 | `llm.records.max_chars` | int | 200000 | 单条记录里 request/response 文本最大保留字符数（1000–5000000，超出截断） |
-| `context.keep_recent_tool_results` | int | 6 | 发给模型时保留最近几条工具输出原文；更早的大输出折叠为占位符（0–50；原记录仍完整保存在库/证据里） |
-| `context.fold_tool_result_min_chars` | int | 400 | 旧工具输出超过多少字符才折叠（0–100000） |
-| `prompts.recall_max_chars` | int | 6000 | skills / prompt-templates 注入 system prompt 的总字符预算（500–100000） |
+| `context.keep_recent_tool_results` | int | 2 | 上下文压缩发生时保留最近几条工具输出原文，其余大输出折叠（0–50；日常轮次不逐轮折叠以保证前缀缓存命中） |
+| `context.fold_tool_result_min_chars` | int | 200 | 上下文压缩时旧工具输出超过多少字符才折叠（0–100000；日常轮次不改写历史） |
+| `prompts.recall_max_chars` | int | 1200 | skills / prompt-templates 目录注入 system prompt 的总字符预算（技能正文由 `skill` 工具按需取回；500–100000） |
 | `planning.max_nodes` | int | 8 | planner 单次计划的最大节点数（2–20；越小越省上下文） |
-| `planning.max_loops` | int | 3 | 目标未达成时最多增量重规划几轮（0–10；0 = 不重规划，保持单次计划行为） |
-| `planning.goal_eval_enabled` | bool | true | 计划节点跑完后是否调用 judge 做 goal 级评估（关闭则只按节点状态确定性判定；`max_loops=0` 时固定按旧行为确定性判定） |
+| `context.history_messages` | int | 60 | 每次运行从 DB 加载的历史消息条数上限（20–200） |
+| `review.evidence_body_chars` | int | 4000 | approver 审核每条证据时拼进提示的正文采样字符预算（200–100000；超长取头 40%+中 20%+尾 40%） |
+| `memory.digest_input_chars` | int | 24000 | digest 预消化输入文本最大字符数（输入先截断再交给 digest 模型） |
+| `limits.tool_timeout_seconds` | int | 120 | 单次工具调用硬超时（秒，与取消令牌同时生效） |
 | `memory.rejected_ttl_days` | int | 30 | 拒绝过的记忆候选在多少天内不得被重新抽取为候选（0–365；0 = 不记住拒绝） |
 | `memory.recall_half_life_days` | int | 30 | 召回打分的时间衰减半衰期（天，1–365）：`memory.recall_half_life_days` 天前的记忆权重减半；越大越看重旧记忆 |
 | `memory.recall_min_score` | int | 0 | 召回最低分（0–1000；0 = 不过滤）：打分低于此值的长期记忆不注入系统提示 |
@@ -57,11 +59,10 @@
 | `tools.target_scope` | str(JSON) | `[]` | 目标范围限制：JSON 字符串数组，支持域名、`*.example.com`、IPv4 CIDR、URL（`https://example.com:8443/api`）、`host:port`、`host/path`、方法前缀（`GET,POST:`）；空 = 不限制；只对能识别 URL/host 的参数生效 |
 | `tools.target_scope_mode` | enum | `approval` | 命中范围外目标时：`approval` 挂起等人工审批（`rule_hit=target_scope:<host>`），`deny` 直接拒绝 |
 | `executor.local_min_context_window` | int | 32000 | 本地 executor 有效工作窗口下限（小于它拒保存） |
-| `judge.send_evidence_body` | bool | true | judge 是否附带证据正文（截断后进 judge prompt；关闭则只给证据 id） |
 | `tools.rate_limit_per_minute` | int | 0 | 工具调用统一速率上限（次/分钟，0–60000；0 = 不限；令牌桶异步等待） |
 | `tools.network_timeout_seconds` | int | 15 | 内置网络工具单次请求超时（秒，1–120） |
 | `tools.max_response_bytes` | int | 1048576 | 内置 HTTP 工具单次响应体字节上限（1024–8388608） |
-| `tools.evidence_max_chars` | int | 20000 | `evidence_get` 默认返回的最大字符数（可用 `limit` 分段读取） |
+| `tools.evidence_max_chars` | int | 8000 | `evidence_get` 默认返回的最大字符数（可用 `limit` 分段读取） |
 | `tools.network_proxy` | str | `""` | 内置网络工具出站代理（`http://host:port`；空 = 直连） |
 | `tools.osint_sources` | str(JSON) | 见默认 | 被动情报数据源模板：`{"ct":"...{domain}...","rdap":"...{kind}/{target}...","dns_resolver":"1.1.1.1:53"}`，可在设置页修改 |
 
@@ -69,7 +70,12 @@
 
 | key | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `tools.allow_risk` | enum | `medium` | 风险上限：`none` / `low` / `medium` / `high` / `critical`；高于上限的调用走审批 |
+| `tools.allow_risk` | enum | `medium` | 风险上限（决定「是否触发审批」）：`none` / `low` / `medium` / `high` / `critical`；高于上限的调用进入审批门，人工或 approver 模型批准后即可执行（审批结果是最终结果），硬拒与 `target_scope` deny 不可审批绕过 |
+| `approvals.model_auto_enabled` | bool | `true` | 启用 approver 角色模型自动审批工具调用（需显式绑定 approver profile，且模型 `allow` 置信 ≥0.7） |
+| `approvals.model_auto_max_risk` | enum | `high` | 允许模型自动审批的最高风险档（默认 `high`）；`target_scope` 与逐工具强制审批（`policy:*`）始终人工 |
+| `approvals.model_auto_timeout_seconds` | int | 60 | 单次模型审批超时秒数，超时/低置信/模型拒绝回落人工挂起 |
+| `approvals.model_auto_evidence` | bool | `true` | 允许复核页手动触发 approver 证据核验建议（仅写审计建议，不改验证状态） |
+| `approvals.model_auto_finding` | bool | `true` | finding 创建后自动触发 approver 审核：缺省自动关联最近工具证据并附正文节选；置信 ≥0.8 时 `accept`→自动 `verified`（`verified_by=model`）、`reject`→保持 `unverified` 并写拒绝备注；低置信仅记建议 |
 | `tools.disabled` | str(JSON) | `[]` | 被禁用的工具名列表（字符串数组）；对内置 / CLI-tool / MCP 工具都生效，`PATCH /api/tools/{name}` 会写这里 |
 | `tools.approval_rules` | str(JSON) | `[]` | 审批规则数组：`{"id","rule":{"kind":"string|regex|argv_prefix",...},"reason"?}`；写入时会严格校验（JSON/正则/argv），运行时配置损坏会 fail-closed（宁可多问/多拒） |
 | `tools.deny_rules` | str(JSON) | 含 `deny-rm-root` | 硬拒规则（同格式；命中直接拒，不进审批）；同样严格校验 + fail-closed |
@@ -77,15 +83,15 @@
 | `tools.approval_timeout_seconds` | int | 600 | 审批超时；超时按拒绝 |
 | `tools.digest_enabled` | bool | false | 大输出是否先由本地小模型压要点 |
 | `tools.digest_over_bytes` | int | 8192 | 超过多少字节才做 digest |
-| `tools.inline_output_bytes` | int | 51200 | 工具输出内联进 transcript 的字节上限（超出则截断，强制写证据并在结果里提示证据 id/回读地址） |
+| `tools.inline_output_bytes` | int | 16384 | 工具输出内联进 transcript 的字节上限（超出则截断，强制写证据并在结果里提示证据 id/回读地址） |
 
 ### 记忆与提示资源
 
 | key | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `workspace.default_cwd` | str | `""` | 新建会话未指定 cwd 时的默认工作目录（绝对路径；空 = 用服务进程当前目录） |
-| `memory.enabled` | bool | true | 记忆 L1–L3（召回注入 + 成功结束后用 memory 角色抽取） |
-| `memory.recall_max_tokens` | int | 800 | 召回注入 token 预算（0 = 不注入；还会被压缩阈值 / 4 封顶） |
+| `memory.enabled` | bool | true | 记忆 L1–L3（`memory_search` 按需召回 + 成功结束后用 memory 角色抽取） |
+| `memory.recall_max_tokens` | int | 400 | `memory_search` 单次召回 token 预算（0 = 不召回；还会被压缩阈值 / 4 封顶） |
 | `prompts.skills_enabled` | bool | true | 是否加载 skills（全局 + 已信任项目级） |
 | `prompts.templates_enabled` | bool | true | 是否加载 prompt-templates |
 
@@ -223,13 +229,15 @@ MCP 协议为 JSON-RPC 2.0（`initialize` → `notifications/initialized` → `t
 - `feishu`：POST `{"msg_type":"text","content":{"text":"..."}}`。
 - `dingtalk`：POST `{"msgtype":"text","text":{"content":"..."}}`。
 
-每个渠道可订阅事件（空数组 = 全部）：`run.completed` / `run.failed` / `run.cancelled` /
-`subagent.finished` / `approval.pending` / `question.pending`；`test` 仅用于手工测试。每次投递结果
-（成功/失败、HTTP 状态码、错误摘要）写入投递记录，保留最近 500 条。通知发送是异步入队，不阻塞运行。
+每个渠道可订阅事件（空数组 = 全部）：`run.completed` / `run.failed` / `run.cancelled` / `run.paused` /
+`run.budget_exhausted` / `subagent.finished` / `approval.pending` / `question.pending`；`test` 仅用于手工测试。
+通知 URL 仅允许 http/https，默认拦截私网/环回/链路本地目标（`notify.allow_private_urls=true` 才允许本地推送）；
+webhook secret 加密存储且 API 不回显（仅 `has_secret`），请求带 `x-wc-signature: sha256=<HMAC-SHA256(body)>` 签名头。
+每次投递结果写入投递记录并裁剪保留最近 1000 条。通知发送是异步入队，不阻塞运行。
 
 ## 模型请求记录（审计）
 
-`llm.records.enabled` 为 true 时，每次模型调用（executor 流式调用以及 planner / judge / memory / compactor 等
+`llm.records.enabled` 为 true 时，每次模型调用（executor 流式调用以及 planner / approver / memory / compactor 等
 `ModelRuntime` 角色，含子代理）都会记录：角色、profile、model、请求快照（messages/tools/采样参数）、
 响应文本、工具调用、tokens、耗时、状态与错误，并关联 `session_id` / `run_id` / `subagent_id`。
 写入前统一做密钥脱敏（`wc_core::redact::scrub_secrets`）与长度截断（`llm.records.max_chars`），
@@ -241,12 +249,13 @@ MCP 协议为 JSON-RPC 2.0（`initialize` → `notifications/initialized` → `t
 （迁移 `0009_finding_reviews`），验证/重测历史存于 `finding_verifications`：
 
 - 字段：`verification_status`（`unverified` / `needs_retest` / `verified` / `false_positive`）、
-  `poe_level`（`poc` / `exploit` / `confirmed`）、`verification_note`、`evidence_ids`、`verified_by/verified_at`、
+  `poe_level`（`poc` / `exploit` / `confirmed`）、`verification_note`、`evidence_ids`（来自 `finding_evidence` 关联表）、`verified_by/verified_at`、
   `retest_count/retest_task_id/last_retested_at`。
+- approver 自动审核只使用 finding 已绑定证据，输出 `{"conclusion":"supports|contradicts|insufficient","confidence":0..1,"evidence_refs":[...],"reason":"..."}`：仅 `supports` 且有效引用全部属于已绑定证据时自动 `verified`（`verified_by=approver`），其余写中文备注保持 `unverified`；模型工具 `finding_update` 禁止写 `verified`/`false_positive`；`retest_result` 写独立 `fix_status`（`unknown/open/fixed/not_applicable`），不改真实性核验状态。
 - 状态迁移集中在 `wc-server/src/api/review.rs::plan_verification`（纯函数，带单元测试）：
   标记 `verified` 需在**本次请求**里提供 `note` 或 `evidence_ids`；标记 `false_positive` 需填写原因（`note`）；
   `needs_retest` / `unverified`（reopen）会清空 `verified_by/verified_at`；证据 id 自动 trim / 去重 / 单条 ≤200 字符 / 最多 50 个。
-- `POST /api/findings/{id}/retest` 创建一条任务白板重测任务并把条目置为 `needs_retest`（累计次数）。
+- `POST /api/findings/{id}/retest` 创建一条任务白板复核任务并把条目置为 `needs_retest`（累计次数）。
 - 界面分工：**任务白板**（`#/tasks`）的任务列与「数据共享（只读看板）」只负责展示与写入共享数据；
   审核 / POE / 重测 / 历史在独立的**审批工作台**（`#/review`）。
 - 导出归档（`POST /api/sessions/{id}/export`）新增 `reviews.json`：每条 = `board_findings` 字段 + 最新
@@ -264,11 +273,10 @@ MCP 协议为 JSON-RPC 2.0（`initialize` → `notifications/initialized` → `t
   `tools.target_scope` 本身 / 模型与角色绑定。`dry_run=true` 只返回 `changes[{key, from, to}]` 不写入。
   白名单：`tools.allow_risk`、`tools.turbo`、`tools.target_scope_mode`、`tools.approval_timeout_seconds`、
   `loop.repeat_threshold`、`loop.on_repeat`、`escalation.enabled`、`escalation.target`、`planning.enabled`、
-  `planning.max_loops`、`planning.goal_eval_enabled`、`memory.candidate_ttl_days`、`memory.recall_min_score`、
-  `context.compaction.percent`。
+  `memory.candidate_ttl_days`、`memory.recall_min_score`、`context.compaction.percent`。
 - **配置体检**（`config_check::config_issues`）：检查审批/硬拒规则与 `tools.policies` / `tools.disabled` /
   `tools.target_scope` 是否损坏、`context.compaction.percent > hard_trim_percent`、角色绑定/降级链引用不存在或已停用
-  profile、未绑定 `judge`、无可用 profile。结果同时出现在 `GET /api/health` 的 `config_issues`、诊断页与
+  profile、未绑定 `approver`、无可用 profile。结果同时出现在 `GET /api/health` 的 `config_issues`、诊断页与
   `wind-chalk doctor` 的 `config_issues` 检查项。
 
 ## 目标范围 / Turbo / 审批 decided_by
@@ -286,28 +294,33 @@ MCP 协议为 JSON-RPC 2.0（`initialize` → `notifications/initialized` → `t
 
 ## 上下文 / 记忆 / 规划优化（对标 wind-pi）
 
-- **旧工具输出折叠**：发给模型前仅保留最近 `context.keep_recent_tool_results` 条工具输出原文，更早且超过
-  `context.fold_tool_result_min_chars` 的输出折叠为占位符（库内记录与证据仍完整）；溢出压缩重试时会用折叠后的消息重建请求。
-- **技能注入预算**：`prompts.recall_max_chars` 控制技能/模板注入总字符数：先列技能目录（名称+短描述），再在剩余预算内填充正文。
-- **工具清单瘦身**：system prompt 只列工具名；CLI/HTTP/脚本/自定义工具清单不再重复描述与参数 schema（以工具定义为准），
-  只保留路径/参数模板/用法。
+- **旧工具输出折叠（仅在压缩边界执行）**：日常请求直接发送 `messages` 原文，不做逐轮滑动折叠——逐轮把「倒数第 3 条工具输出」
+  从原文改写成占位符会让前缀每轮漂移，上游前缀缓存命中率跌到约 80% 以下。现在只在上下文压缩达到阈值（或手动压缩）时，
+  按 `context.keep_recent_tool_results` / `context.fold_tool_result_min_chars` 一次性折叠（库内记录与证据仍完整），
+  其余轮次前缀逐字节稳定。跨 run 系统提示、冷启动（system + 工具 schema 首请求）与压缩边界仍会产生合理的新 prefill。
+- **工具 schema 懒加载**：仅常驻基础工具 + `tool_list`/`tool_call` 元工具；71 个安全工具与 CLI/MCP/自定义工具按需发现与调用，
+  经同一风险门、审批与审计；system prompt 只列常驻工具名。
+- **技能按需取回**：`prompts.recall_max_chars` 控制技能/模板目录注入预算（仅名称+短描述）；正文由 `skill` 工具按名称取回。
+- **工具输出截断**：单次输出上限 1200 行 / 16 KiB（`tools.inline_output_bytes`），超限原文强制落证据库，可按证据 id 回读。
 - **记忆**：拒绝过的候选在 `memory.rejected_ttl_days` 天内不会被重新抽取为候选；召回打分（`rank_for_recall`，
   纯 Rust 内存打分，不引 FTS5/embedding）= 正文关键词命中 ×100 + 实体/别名命中 ×200 + 时间衰减（按
   `memory.recall_half_life_days` 半衰期算 0–99）+ kind 权重 0–6；`memory.recall_min_score` 过滤低分项；L1/L2
   仍保底靠前。每次注入写一条 `memory_recalls` 记录（候选数 / 注入条数 / 消耗 tokens，可在记忆页「最近召回」查看）。
   超过 `memory.candidate_ttl_days` 的长期候选自动归档（`rejected`，`source_json.expired_reason=candidate_ttl`）。
-  记忆抽取输出上限 1024 tokens（与 judge 评审一致）。
+  记忆抽取输出上限 1024 tokens（与 approver 评审一致）。
 - **规划**：`planning.max_nodes` 控制最大节点数；planner 额外获得「记忆摘要 + 最近 4 条对话（截短 400 字/条）」背景，
-  续聊/长会话不丢前置上下文也不塞整段历史；要求最终有 check 节点、避免重复已完成工作，输出上限降到 2048 tokens。
-  **攻击意图与资产锚定（0.3.1）**：规划前服务端提供 `plan_context`（当前授权范围 + 按 `TargetScope` 过滤后的资产与事实 +
+  续聊/长会话不丢前置上下文也不塞整段历史；只输出纯 work 节点，避免重复已完成工作，输出上限 2048 tokens。
+  **攻击意图与资产锚定**：规划前服务端提供 `plan_context`（当前授权范围 + 按 `TargetScope` 过滤后的资产与事实 +
   未覆盖资产 + 既有发现 + 覆盖度）；planner 为安全测试节点输出 `intent`（hypothesis / vuln_class / verify_method /
   evidence_required / severity）与 `asset_ids`。`asset_ids` 只能引用资产清单里的 id，编造或范围外 id 会校验失败并触发修复重写；
-  计划落库时同时保存节点 `intent_json` / `asset_ids_json` 与计划级 `scope_snapshot_json`。节点指令与计划面板展示攻击意图与
-  锚定资产，执行器 system prompt 附带 `[资产清单]` 图例（id → kind/value）。
-  **目标级评估与增量重规划（0.3.2）**：有效节点跑完（无失败且至少一个完成）→ 确定性判定 goal 达成；
-  否则在 `planning.goal_eval_enabled=true` 且 `planning.max_loops>0` 时调用 `judge` 做 goal 级评估（可结合未覆盖资产与既有发现，
-  输出 `met/gaps/evidence_refs/reason`，引用必须有效）。未达成且 `loop_count < planning.max_loops` 时 planner 产出增量修订
-  （`reason/gaps/drop/modify/add`）：只能废弃或修改未完成节点，新增节点必须通过依赖/无环/验收/资产锚定校验；
-  修订落库 `plan_revisions`（含 gaps 与增删改快照），计划 revision 递增并记录 `loop_count`，通道发 `plan.revised` 与新增节点
-  `task.created`；被废弃节点状态为 `superseded`（保留原验收判定供审计）。重规划仍受 `limits.max_turns` / `limits.max_tokens` /
-  `limits.run_timeout_minutes` 硬约束；`planning.max_loops=0` 时退回单次计划行为。
+  计划落库时保存节点 `intent_json` / `asset_ids_json`。节点指令与计划面板展示攻击意图与锚定资产，
+  执行器 system prompt 附带 `[资产清单]` 图例（id → kind/value）。
+  **执行与终态（0.4.0 净切）**：planner 只产出 work 节点；节点终态按执行结果直接判定 `done`/`failed`，
+  依赖失败/跳过的下游自动 `skipped` 并继续传播；全部终态后发布 `execution.summary` 并落计划终态（有失败则 run `failed`）。
+  预算耗尽/超时把未执行节点标 `skipped` 而非 `failed`。不再有评估节点、goal 级评估、自动重规划或手动修订链。
+  **探索图**：节点终态自动写入一条探索事实（成功 `fact` / 失败也写 `fact` 并标注结果，不写 `negative`；带节点键、资产锚定与证据引用；
+  `source` = `executor`/`verifier`/`approver` 等）。模型可用 `record_fact` 追加已确认/已否定情报，
+  `finding_record` 同步写入 `kind=finding` 事实与锚点；血缘写 `node --yields--> fact` / `node --proves--> finding` /
+  `fact|finding --covers--> asset`，锚点表 `exploration_anchors` 支撑覆盖度（`coverage_report` / `plan_context` / 计划页覆盖视图）。
+  关键情报共享：planner 背景含探索事实与子代理摘要；执行器 system prompt 追加 `[关键情报]`；节点指令注入与锚定资产相关的
+  事实（含已否定方向）；`task_board_list` 同时返回事实列表；`graph_overview` / `node_detail` / `list_untested_assets` 供模型检索。

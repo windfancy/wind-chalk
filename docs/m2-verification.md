@@ -83,6 +83,6 @@ cargo build --release
 
 ## 下一步（M3 起点）
 
-M3（乐观 9d / 现实 12d / 悲观 15d）：`plans/plan_nodes/evidence/tool_calls/evaluations/context_compactions` 仓储、PlanManager 与 EvaluationManager 落库（按 §3.6 同步顺序驱动）、确定性验收（Command/Artifact）经风险门、`judge` 角色（仅 Manual/prose + 证据引用校验）、证据原子落盘与 `evidence_id` 回填、`runs.checkpoint_json` 与 step 边界恢复、`/plan`、`/evidence`、`/runs/{id}/replay`、导出归档、前端计划面板与证据面板。
+M3 历史范围（0.4.0 已净切）：`plans/plan_nodes/evidence/tool_calls/context_compactions` 仓储、纯 work 计划执行、证据原子落盘与关联回填、`runs.checkpoint_json` 恢复、`/plan`、`/evidence`、`/runs/{id}/replay`、导出归档、前端计划面板与证据面板；旧评估节点与重规划已移除。
 
 编码前先出 M3 任务清单并确认；开始前先跑 `scripts/backup.ps1`。

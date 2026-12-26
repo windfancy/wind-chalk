@@ -8,7 +8,7 @@
   "seq": 12,                       // 会话内单调递增（通道消息与普通消息共用 sessions.next_seq）
   "session_id": "s_…",
   "run_id": "r_…",                 // 可为空（会话级事件）
-  "channel": "execution",          // plan | execution | eval | context | system
+  "channel": "execution",          // plan | execution | context | system
   "kind": "tool.result",
   "actor": "execution_manager",    // 谁写的（用于审计与过滤）
   "task_id": null,                 // 计划节点 id 等
@@ -24,10 +24,10 @@
 
 | kind | 关键 payload 字段 |
 | --- | --- |
-| `task.created` | `task_id`（节点 key）、`title`、`kind`（work/check/…）、`depends_on`、`acceptance`、`intent?`（攻击意图：hypothesis/vuln_class/verify_method/evidence_required/severity）、`asset_ids`（锚定资产 id 列表） |
-| `task.status` | `task_id`、`status`（pending/running/done/failed/skipped/superseded）、`attempts`、`reason?`（如 `evaluation_failed` / `replanned` / `replanned_modify`） |
+| `created` | `plan_id`、`revision`、`objective`、`analysis?`、`nodes`（纯 work 节点清单：key/title/depends_on/intent/asset_ids） |
+| `task.created` | `task_id`（节点 key）、`title`、`depends_on`、`intent?`（攻击意图：hypothesis/vuln_class/verify_method/evidence_required/severity）、`asset_ids`（锚定资产 id 列表） |
+| `task.status` | `task_id`、`status`（pending/running/done/failed/skipped）、`attempts`、`reason?`（如 `dependency_failed`）、`via_subagent?` |
 | `instruction.issued` | `task_id`、`text`（给 executor 的指令，含攻击意图与锚定资产） |
-| `revised` | `plan_id`、`revision`、`reason?`、`gaps?`（重规划时的 gaps）、`changes?`（`{added,dropped,modified}`）、`scope_snapshot?`（规划时冻结的授权范围快照） |
 
 ## execution（执行）
 
@@ -40,26 +40,18 @@
 | `subagent.finished` | `subagent_id`、`child_session_id`、`task_id`、`status`（done/failed/cancelled）、`result_summary`、`error`、`turns`、`tokens` |
 | `error` | `stage`、`category`、`retryable`、`code`、`message`（已脱敏） |
 | `retry` | `stage`、`attempt`、`delay_ms` |
-| `summary` | `text`（收尾摘要） |
+| `summary` | `plan_id`、`objective`、`total`、`done`、`failed`、`skipped`、`failed_nodes`、`nodes[]`、`text`（计划终态汇总） |
 | `approval.requested` | `approval_id`、`tool_call_id`、`tool_name`、`args`（完整参数）、`args_hash`、`risk`、`rule_hit?`、`scope_key`、`timeout_seconds` |
 | `approval.resolved` | `approval_id`、`tool_call_id`、`decision`（allow_once/allow_session/deny）、`decided_by`（human/timeout/system/rule）、`rule_id?`、`reason?`、`args_hash?`、`scope_key?` |
 | `question.asked` | `question_id`、`tool_call_id`、`prompt`（`{question, options?}`）、`expires_at_ms`、`timeout_seconds` |
 | `question.answered` | `question_id`、`tool_call_id`、`status`（answered/timeout）、`answer?` |
 | `delegate.started` / `delegate.done` | 子任务委派（预留；M8） |
 
-## eval（评估）
-
-| kind | 关键 payload 字段 |
-| --- | --- |
-| `evaluation.result` | `node_key`（或 acceptance id）、`verdict`（passed/failed/unverified）、`source`（deterministic/judge/manual）、`evidence_refs`、`reason` |
-| `feedback` | `target`（plan/…）、`text`（给执行者的反馈） |
-| `goal.outcome` | `outcome`（met/unmet）、`source`（deterministic/judge）、`reason`、`gaps`（未达成方向）、`evidence_refs`、`failed_nodes`、`criteria_checked`、`loops`（已执行的重规划轮数） |
-
 ## context（压缩）
 
 | kind | 关键 payload 字段 |
 | --- | --- |
-| `compaction.started` | `manager`（plan/execution/eval）、`threshold`、`tokens_before`、`forced` |
+| `compaction.started` | `manager`（execution）、`threshold`、`tokens_before`、`forced` |
 | `compaction.done` | `manager`、`threshold`、`tokens_before`、`tokens_after`、`messages_before`、`messages_after`、`chunks`、`degraded`、`escalated_to?`、`fallbacks`、`reason`、`summary_preview` |
 | `compaction.skipped` | 同上（`reason` 说明为何没压） |
 
@@ -72,6 +64,7 @@
 | `role.fallback` | `role`、`from`、`to`、`reason` |
 | `notice` | `code`、`text`、`level`（info/warn/error）+ 按 code 附加字段（见下） |
 | `error` | `code`、`message` |
+| `report` | `message_id`、`outcome`、`conclusion`、`regenerated`（完成报告已落库为 assistant 消息，`content.kind="run_report"`） |
 | `done` | `outcome`、`turns`、`duration_ms`、`usage`（input/output/cache_read）、`error?` |
 
 ### `system.notice` 的常见 `code`

@@ -223,6 +223,9 @@ try {
     $plan = Invoke-Api -Path "/api/sessions/$sessionId/plan"
     Check "plan endpoint reachable (empty before any plan)" ($plan.Status -eq 200 -and $null -eq $plan.Json.plan) ("status=" + $plan.Status)
 
+    $exploration = Invoke-Api -Path "/api/sessions/$sessionId/exploration"
+    Check "exploration endpoint reachable" ($exploration.Status -eq 200 -and $null -ne $exploration.Json.coverage -and ($exploration.Json.facts | Measure-Object).Count -eq 0) ("status=" + $exploration.Status + " body=" + $exploration.Text)
+
     $evidence = Invoke-Api -Path "/api/sessions/$sessionId/evidence"
     Check "evidence endpoint reachable" ($evidence.Status -eq 200 -and ($evidence.Json.evidence | Measure-Object).Count -eq 0) ("status=" + $evidence.Status)
 
@@ -383,10 +386,17 @@ try {
     $cwdSessionId = $cwdSession.Json.session.id
     $cwdDir = Join-Path $homeDir "ui-work"
     New-Item -ItemType Directory -Force -Path $cwdDir | Out-Null
+    $cwdUnbound = Invoke-Api -Method PATCH -Path "/api/sessions/$cwdSessionId" -Headers $csrfHeaders -Body @{ cwd = $cwdDir }
+    Check "session cwd rejects unbound folder" ($cwdUnbound.Status -eq 400) ("status=" + $cwdUnbound.Status)
+    $wsBind = Invoke-Api -Method POST -Path "/api/workspaces" -Headers $csrfHeaders -Body @{ name = "smoke-ws"; root_path = $cwdDir }
+    $wsId = $wsBind.Json.workspace.id
     $cwdPatch = Invoke-Api -Method PATCH -Path "/api/sessions/$cwdSessionId" -Headers $csrfHeaders -Body @{ cwd = $cwdDir }
-    Check "session cwd can be changed" ($cwdPatch.Status -eq 200 -and $cwdPatch.Json.session.cwd -eq $cwdDir) ("status=" + $cwdPatch.Status + " body=" + $cwdPatch.Text)
+    $cwdActual = ($cwdPatch.Json.session.cwd -replace '\\', '/').TrimEnd('/')
+    $cwdExpected = ($cwdDir -replace '\\', '/').TrimEnd('/')
+    Check "session cwd can be changed to bound workspace" ($wsBind.Status -eq 201 -and $cwdPatch.Status -eq 200 -and $cwdActual -eq $cwdExpected) ("status=" + $cwdPatch.Status + " body=" + $cwdPatch.Text)
     $cwdDelete = Invoke-Api -Method DELETE -Path "/api/sessions/$cwdSessionId" -Headers $csrfHeaders
-    Check "cwd session deleted" ($cwdDelete.Status -eq 200) ("status=" + $cwdDelete.Status)
+    $wsDel = if ($wsId) { Invoke-Api -Method DELETE -Path "/api/workspaces/$wsId" -Headers $csrfHeaders } else { @{ Status = 0 } }
+    Check "cwd session deleted" ($cwdDelete.Status -eq 200 -and $wsDel.Status -eq 200) ("status=" + $cwdDelete.Status + "/" + $wsDel.Status)
 
     $healthPaths = Invoke-Api -Path "/api/health"
     Check "health exposes paths (db_file)" ($healthPaths.Status -eq 200 -and $healthPaths.Json.paths.db_file -match "wind-chalk\.db") ("status=" + $healthPaths.Status)
@@ -432,7 +442,7 @@ try {
     $alt2Deleted = Invoke-Api -Method DELETE -Path "/api/model-profiles/$alt2Id" -Headers $csrfHeaders
     Check "alt profiles cleaned up" ($altDeact.Status -eq 200 -and $altDeleted.Status -eq 200 -and $alt2Deleted.Status -eq 200) ("statuses=" + $altDeact.Status + "/" + $altDeleted.Status + "/" + $alt2Deleted.Status)
 
-    # 任务白板：添加 → 下发 → 进行中 → 提交验收 → 验收通过；情报共享；多智能体/已启用工具可见
+    # 任务白板：添加 → 下发 → 进行中 → 执行完成；情报共享；多智能体/已启用工具可见
     $boardSession = Invoke-Api -Method POST -Path "/api/sessions" -Headers $csrfHeaders -Body @{ title = "board" }
     $boardSid = $boardSession.Json.session.id
     $taskAdd = Invoke-Api -Method POST -Path "/api/sessions/$boardSid/tasks" -Headers $csrfHeaders -Body @{ title = "smoke task"; acceptance = "echo ok"; owner = "executor" }
@@ -440,15 +450,14 @@ try {
     Check "board task created" ($taskAdd.Status -eq 201 -and $taskId -and $taskAdd.Json.task.status -eq "pending") ("status=" + $taskAdd.Status)
     $t1 = Invoke-Api -Method PATCH -Path "/api/tasks/$taskId" -Headers $csrfHeaders -Body @{ status = "dispatched" }
     $t2 = Invoke-Api -Method PATCH -Path "/api/tasks/$taskId" -Headers $csrfHeaders -Body @{ status = "in_progress" }
-    $t3 = Invoke-Api -Method PATCH -Path "/api/tasks/$taskId" -Headers $csrfHeaders -Body @{ status = "review"; result_summary = "smoke result" }
-    $t4 = Invoke-Api -Method PATCH -Path "/api/tasks/$taskId" -Headers $csrfHeaders -Body @{ status = "done"; review_note = "ok" }
-    Check "board task goes through dispatch/status/acceptance" ($t1.Status -eq 200 -and $t2.Status -eq 200 -and $t3.Status -eq 200 -and $t4.Status -eq 200 -and $t4.Json.task.status -eq "done") ("statuses=" + $t1.Status + "/" + $t2.Status + "/" + $t3.Status + "/" + $t4.Status)
+    $t3 = Invoke-Api -Method PATCH -Path "/api/tasks/$taskId" -Headers $csrfHeaders -Body @{ status = "done"; result_summary = "smoke result"; review_note = "ok" }
+    Check "board task goes through dispatch/status/done" ($t1.Status -eq 200 -and $t2.Status -eq 200 -and $t3.Status -eq 200 -and $t3.Json.task.status -eq "done") ("statuses=" + $t1.Status + "/" + $t2.Status + "/" + $t3.Status)
     $findingAdd = Invoke-Api -Method POST -Path "/api/sessions/$boardSid/findings" -Headers $csrfHeaders -Body @{ kind = "insight"; content = "smoke intel" }
     Check "board finding shared" ($findingAdd.Status -eq 201 -and $findingAdd.Json.finding.content -eq "smoke intel") ("status=" + $findingAdd.Status)
         $findingId = $findingAdd.Json.finding.id
     $badVerify = Invoke-Api -Method PATCH -Path "/api/findings/$findingId/verification" -Headers $csrfHeaders -Body @{ status = "verified"; poe_level = "exploit" }
     Check "finding verified without note/evidence rejected" ($badVerify.Status -eq 400) ("status=" + $badVerify.Status)
-    $verify = Invoke-Api -Method PATCH -Path "/api/findings/$findingId/verification" -Headers $csrfHeaders -Body @{ status = "verified"; poe_level = "exploit"; note = "smoke verify"; evidence_ids = @("ev_smoke") }
+    $verify = Invoke-Api -Method PATCH -Path "/api/findings/$findingId/verification" -Headers $csrfHeaders -Body @{ status = "verified"; poe_level = "exploit"; note = "smoke verify" }
     Check "finding verification and POE saved" ($verify.Status -eq 200 -and $verify.Json.finding.verification_status -eq "verified" -and $verify.Json.finding.poe_level -eq "exploit") ("status=" + $verify.Status + " body=" + $verify.Text)
     $retest = Invoke-Api -Method POST -Path "/api/findings/$findingId/retest" -Headers $csrfHeaders -Body @{ instruction = "smoke retest" }
     Check "finding retest creates task" ($retest.Status -eq 201 -and $retest.Json.finding.verification_status -eq "needs_retest" -and $retest.Json.finding.retest_count -eq 1 -and $retest.Json.task.status -eq "pending") ("status=" + $retest.Status + " body=" + $retest.Text)
@@ -469,6 +478,21 @@ $board = Invoke-Api -Path "/api/sessions/$boardSid/board"
     Check "subagent spawn validates required fields" ($badSub.Status -eq 400) ("status=" + $badSub.Status)
     $subTraces = Invoke-Api -Path "/api/sessions/$boardSid/subagents/traces?q=smoke"
     Check "subagent trace search reachable" ($subTraces.Status -eq 200 -and $null -ne $subTraces.Json.matches) ("status=" + $subTraces.Status)
+
+    # 资产管理（0.3.5 全局资产库，与会话剥离）：登记 → 改名称 → 加事实 → 列表 → 删事实 → 删资产
+    $assetAdd = Invoke-Api -Method POST -Path "/api/assets" -Headers $csrfHeaders -Body @{ kind = "endpoint"; value = "https://example.com/admin"; label = "smoke asset" }
+    $assetId = $assetAdd.Json.asset.id
+    Check "asset created" ($assetAdd.Status -eq 201 -and $assetId -and $assetAdd.Json.asset.kind -eq "endpoint") ("status=" + $assetAdd.Status)
+    $assetPatch = Invoke-Api -Method PATCH -Path "/api/assets/$assetId" -Headers $csrfHeaders -Body @{ label = "smoke asset renamed" }
+    $assetFact = Invoke-Api -Method POST -Path "/api/assets/$assetId/facts" -Headers $csrfHeaders -Body @{ fact_type = "fingerprint"; value = "nginx/1.24" }
+    $assetFactId = $assetFact.Json.fact.id
+    $assetList = Invoke-Api -Path "/api/assets?kind=endpoint"
+    $assetItem = @($assetList.Json.assets | Where-Object { $_.id -eq $assetId })[0]
+    Check "asset listed with facts" ($assetPatch.Status -eq 200 -and $assetFact.Status -eq 201 -and $assetList.Status -eq 200 -and $assetItem.label -eq "smoke asset renamed" -and @($assetItem.asset_facts | Where-Object { $_.value -eq "nginx/1.24" }).Count -ge 1) ("statuses=" + $assetPatch.Status + "/" + $assetFact.Status + "/" + $assetList.Status)
+    $factDel = Invoke-Api -Method DELETE -Path "/api/assets/$assetId/facts/$assetFactId" -Headers $csrfHeaders
+    $assetDel = Invoke-Api -Method DELETE -Path "/api/assets/$assetId" -Headers $csrfHeaders
+    Check "asset fact and asset deleted" ($factDel.Status -eq 200 -and $assetDel.Status -eq 200) ("statuses=" + $factDel.Status + "/" + $assetDel.Status)
+
     $taskDel = Invoke-Api -Method DELETE -Path "/api/tasks/$taskId" -Headers $csrfHeaders
     $boardSessDel = Invoke-Api -Method DELETE -Path "/api/sessions/$boardSid" -Headers $csrfHeaders
     Check "board cleanup ok" ($taskDel.Status -eq 200 -and $boardSessDel.Status -eq 200) ("statuses=" + $taskDel.Status + "/" + $boardSessDel.Status)
@@ -493,11 +517,12 @@ $board = Invoke-Api -Path "/api/sessions/$boardSid/board"
     Check "mcp probe reachable (probed=true)" ($mcpProbe.Status -eq 200 -and $mcpProbe.Json.probed -eq $true -and $null -ne $mcpProbe.Json.servers) ("status=" + $mcpProbe.Status)
 
     # 通知渠道：列表 / 校验 / 建-改-删 / 投递记录
+    $null = Invoke-Api -Method PUT -Path "/api/settings" -Headers $csrfHeaders -Body @{ patch = @{ "notify.allow_private_urls" = $true } }
     $notifyList = Invoke-Api -Path "/api/notify/channels"
     Check "notify channels endpoint reachable" ($notifyList.Status -eq 200 -and $null -ne $notifyList.Json.channels -and $notifyList.Json.events.Count -ge 6) ("status=" + $notifyList.Status)
     $notifyBad = Invoke-Api -Method POST -Path "/api/notify/channels" -Headers $csrfHeaders -Body @{ name = "bad"; kind = "sms"; url = "https://example.com" }
     Check "notify channel invalid kind rejected" ($notifyBad.Status -eq 400) ("status=" + $notifyBad.Status)
-    $notifyCreated = Invoke-Api -Method POST -Path "/api/notify/channels" -Headers $csrfHeaders -Body @{ name = "smoke-hook"; kind = "webhook"; url = "https://example.com/hook"; events = @("run.failed"); enabled = $false }
+    $notifyCreated = Invoke-Api -Method POST -Path "/api/notify/channels" -Headers $csrfHeaders -Body @{ name = "smoke-hook"; kind = "webhook"; url = "http://127.0.0.1:1/hook"; events = @("run.failed"); enabled = $false }
     Check "notify channel created" ($notifyCreated.Status -eq 201 -and $notifyCreated.Json.id -like "ntf_*" -and $notifyCreated.Json.has_secret -eq $false) ("status=" + $notifyCreated.Status + " body=" + $notifyCreated.Text)
     $notifyId = $notifyCreated.Json.id
     $notifyPatched = Invoke-Api -Method PATCH -Path "/api/notify/channels/$notifyId" -Headers $csrfHeaders -Body @{ enabled = $true }

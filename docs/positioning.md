@@ -1,4 +1,4 @@
-# 产品定位与术语表（0.3.2 定稿）
+# 产品定位与术语表（0.3.3 定稿）
 
 ## 定位
 
@@ -21,32 +21,45 @@
   硬拒规则、审批规则与逐工具策略独立管理；预设只动白名单键，不触碰这些安全边界。
   后续阶段引入的任务级授权凭证与破坏性动作二次审批，同样必须显式配置、可审计。
 - **通用性**：安全测试只是使用场景之一；同一套任务白板、数据共享、审批工作台也可用于普通研发任务。
-- **规划器（0.3.1）**：planner 以「目标 → 攻击意图 → 资产锚定 → 可验收节点」产出计划；安全测试节点必须写明攻击假设、
+- **规划器**：planner 以「目标 → 攻击意图 → 资产锚定 → 可执行 work 节点」产出计划；安全测试节点必须写明攻击假设、
   漏洞类别、验证方式与证据要求，并锚定到当前授权范围内的资产 id（编造或越界 id 会被校验拒绝并要求重写）。
-  规划时冻结授权范围快照（`plans.scope_snapshot_json`），便于回放与审计核对当时的授权边界。
-- **目标驱动闭环（0.3.2）**：`goal → 规划 → 执行 → 节点验收 → goal 级评估 → 增量重规划 → … → goal 达成`。
-  goal 级评估确定性优先（全部有效节点完成且无失败），否则由 judge 结合证据、未覆盖资产与既有发现判定并给出 gaps；
-  未达成且未超过 `planning.max_loops` 时 planner 只做增量修订（drop 失败节点 / modify 未完成节点 / add 新验证节点），
-  已完成节点保留不动，修订历史与 gaps 落库可审计。
+  授权范围以当前实时 `TargetScope` 为准（Gate 与所有工具共享同一份可变范围，`scope_add` 立即生效）。
+- **执行闭环（0.4.0 净切）**：planner 只产出纯 work 节点；节点终态按执行结果直接判定 `done`/`failed`，
+  依赖失败/跳过的下游自动 `skipped` 并继续传播；全部节点终态后输出 `execution.summary` 汇总，有失败节点则 run `failed`。
+  计划跑完即终态，不自动重规划，也不再保留评估节点与评估角色。
+- **探索图**：事实（已确认 / 已否定 / 发现）、血缘边（yields / proves / covers）与资产锚点
+  构成会话级探索图；节点终态自动沉淀结果事实，模型可用 `record_fact` 追加情报，`finding_record` 同步入图，
+  覆盖度按锚点判定（哪些节点/事实测过哪些资产）。关键情报（事实 / 发现 / 子代理摘要）在 planner、
+  执行器、节点指令与任务白板间共享，计划页提供事实血缘、资产覆盖视图与「资产—事实—节点/证据」关系图。
+- **经验记忆层（方案 B）**：`exploration_facts/edges/anchors` 是资产/事实/证据的唯一事实源；
+  L3 记忆只存可复用经验（工具用法、误报特征、已否定方向、用户约定），带 `asset_ids` /
+  `evidence_ids` / `scope_key` / `valid_until` 锚点，按会话授权范围隔离召回并注入 planner 背景。
+  行为由 `memory.auto_extract`、`memory.scope_isolated_recall`、`memory.planner_experience_tokens` 显性配置。
+- **完成报告**：运行结束（含计划路径与直接对话路径）确定性生成 `run_report` 并落库为 assistant 消息，
+  对话框直接展示结论卡片；历史会话可用「补生成报告」重建。
 
 ## 术语表
 
 | 术语 | 界面位置 | 含义 |
 | --- | --- | --- |
 | 工作台 | `#/`（导航「工作台」） | 会话列表 + 对话流（流式增量）+ 工具卡片 + 数据通道抽屉 |
-| 任务白板 | `#/tasks` / `#/tasks/:sessionId`（导航「任务白板」） | 任务看板（待下发 / 进行中 / 待验收 / 已验收 / 驳回·失败）+ 多智能体监测 + 子代理面板 + 数据共享（只读看板） |
-| 数据共享（只读看板） | 任务白板页下半部分 | 展示共享的事实 / 发现 / 风险 / 决策（含证据关联）与手工写入表单；**只读，不含审核动作**；接口字段 `findings`（`board_findings`） |
+| 任务白板 | `#/tasks` / `#/tasks/:sessionId`（导航「任务白板」） | 任务胶囊墙（待下发 / 进行中 / 执行完成 / 失败 / 已跳过，点「详情」查看与操作）+ 子代理胶囊 + 多智能体监测 + 数据共享（只读看板） |
+| 数据共享（只读看板） | 任务白板页下半部分 | 展示共享的事实 / 发现 / 风险 / 决策（含证据关联）与探索事实（已确认 / 已否定 / 发现 + 锚定资产），并显示资产覆盖摘要与计划页入口；**只读，不含审核动作**；接口字段 `findings`（`board_findings`）与 `facts`（`exploration_facts`） |
 | 审批工作台 | `#/review`（导航「审批工作台」） | 对数据共享里的条目做审核：验证状态 / POE / 证据 / 重测 / 历史；与只读看板分离 |
 | finding / 共享数据条目 | 接口 `board_findings` 行 | 一条共享数据（kind：`fact` / `insight` / `risk` / `decision` 等）；审核状态存在 `finding_reviews`（`FindingReview`） |
 | 验证状态 | 审批工作台 | `unverified` 未验证 / `needs_retest` 待重测 / `verified` 已验证 / `false_positive` 误报 |
 | POE | 审批工作台 | Proof of Exploit / 证据强度：`poc` / `exploit` / `confirmed` |
 | 重测 | 审批工作台 / 任务白板 | 为 finding 生成一条重测任务并把状态置 `needs_retest`（累计次数与最近重测时间） |
-| 资产（asset） | 数据底座（迁移 0011） | `assets` / `asset_facts` 表记录授权测试中发现的目标（域名 / 子域 / IP / 服务 / 端点 / 应用）及其指纹事实，可关联 `evidence_id` |
+| 资产（asset） | 数据底座（迁移 0011 / 0016）/ 独立资产管理页 `#/assets` | **全局资产库**（`assets` 按 `(kind,value)` 全库唯一，维护域名 / 子域 / IP / 服务 / 端点 / 应用及其指纹事实，可关联 `evidence_id`）；`asset_groups` 资产组把资产分组，会话通过 `session_asset_groups` 绑定资产组获得授权（授权 = 绑定组并集 ∪ 本会话新发现资产）。模型用 `asset_upsert` 写入（自动授权给该会话），人工在资产管理页登记/改名称/删除/增删事实/编组，在会话头「资产组」绑定；覆盖状态与锚定节点见计划页「资产覆盖视图」 |
 | 流量记录（traffic_records） | 数据底座（迁移 0011） | 代理/工具产生的请求与响应原文索引，`evidence_id` 指向内容寻址原文，供 finding 与复测绑定 |
+| 探索事实（exploration_facts） | 数据底座（迁移 0014）/ 计划页「事实、血缘与锚点」 | 节点/工具产出的结构化情报：`fact` 已确认 / `negative` 已否定方向 / `finding` 发现；带节点键、资产锚定与证据引用 |
+| 血缘边（exploration_edges） | 计划页「事实、血缘与锚点」 | 探索图关系：`node --yields--> fact`、`node --proves--> finding`、`fact/finding --covers--> asset` |
+| 资产锚点（exploration_anchors） | 计划页「资产覆盖视图」 | 把节点 / 事实 / 发现锚定到资产；覆盖度按锚点判定，`tested_by` 给出测过该资产的节点 |
+| 自动审核 | `approvals.model_auto_finding` / `review.evidence_body_chars` | approver 结构化结论（supports/contradicts/insufficient）只自动落 verified（需有效证据引用），其余写中文备注待人工 |
 | 数据通道 | `#/channel` / `#/channel/:sessionId`（导航「数据通道」） | 服务端已落库的通道消息（与 SSE 同一份数据），支持选会话、过滤、全文搜索、导出 |
 | 运行回放 | `#/replay` / `#/replay/:runId`（导航「运行回放」） | 按通道日志回放一次运行的只读时间线；不带 runId 时先选会话再选运行 |
-| 候选记忆 | 记忆页 | 长期记忆（L3）里待审阅的条目（`candidate`）；只有接受后才会参与召回注入；超过 `memory.candidate_ttl_days` 未审阅会被归档为 `rejected` |
+| 候选记忆 | 记忆页 | 经验层（L3）里待审阅的条目（`candidate`）；只有接受后才会参与召回与规划注入；带资产/证据/授权范围锚点；超过 `memory.candidate_ttl_days` 未审阅会被归档为 `rejected` |
 | 最近召回 | 记忆页 | 每次运行注入了哪些长期记忆、候选数、注入条数、消耗 token（`memory_recalls`） |
 | 预设 | 通用设置页 | 内置配置模板（`default` / `strict_security`），只改白名单键，可先预览差异 |
-| 配置体检 | 诊断页 / `wind-chalk doctor` | `config_issues`：规则 JSON 损坏、目标范围非法、压缩阈值矛盾、悬空绑定、缺 judge / 可用 profile 等问题列表 |
+| 配置体检 | 诊断页 / `wind-chalk doctor` | `config_issues`：规则 JSON 损坏、目标范围非法、压缩阈值矛盾、悬空绑定、未绑定 approver / 无可用 profile 等问题列表 |
 | 审批门 | 审批与安全页 | 硬拒规则 → 目标范围 → 会话授权 → 逐工具策略 → 风险上限 → 审批规则 的统一裁定；均有 `decided_by` 审计 |
