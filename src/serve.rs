@@ -375,23 +375,15 @@ async fn serve(common: Common) -> anyhow::Result<()> {
         tracing::info!(applied, "已应用数据库迁移");
     }
 
-    // 重启修复：非终态的 run 一律标 interrupted（M3 起由用户决定是否恢复）。
-    let now = wc_core::clock::now_rfc3339();
-    let repaired = db
-        .run_sync(|conn| {
-            let changed = conn.execute(
-                "UPDATE runs SET status = 'interrupted', error = 'interrupted', ended_at = ?1
-                 WHERE status IN ('running','waiting_approval','waiting_input','paused','queued')",
-                [now.clone()],
-            )?;
-            Ok(changed)
-        })
-        .unwrap_or(0);
-    if repaired > 0 {
-        tracing::warn!(repaired, "启动时把非终态运行标记为 interrupted");
-    }
-
     let store = Arc::new(SqliteStore::new(db));
+    // 重启修复：非终态 run/subagent/tool_call 标 interrupted，陈旧 active_run_id 清空（含 sessions.status）。
+    match store.recover_interrupted_runs().await {
+        Ok(repaired) if repaired > 0 => {
+            tracing::warn!(repaired, "启动时清理陈旧 active_run_id 并标记残留运行为 interrupted");
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(%error, "启动修复残留运行记录失败"),
+    }
 
     // 非回环绑定或 auth=required：需要登录。首次启动无账户时生成一次性 setup token（0600）。
     let auth_required = matches!(server.auth_mode, wc_core::config::AuthMode::Required)
@@ -474,8 +466,27 @@ async fn serve(common: Common) -> anyhow::Result<()> {
         );
     }
 
+    let shutdown_state = state.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            // 先取消所有在跑 run，等它们 finalize 落库清 active_run_id，再关监听（最多等 10 秒）。
+            let cancelled = shutdown_state.runs.cancel_all();
+            tracing::info!(cancelled, "已取消在跑运行，等待收尾");
+            for _ in 0..200 {
+                if shutdown_state.runs.active_count() == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if shutdown_state.runs.active_count() > 0 {
+                tracing::warn!(
+                    remaining = shutdown_state.runs.active_count(),
+                    "仍有运行未在 10 秒内收尾，强制标记 interrupted"
+                );
+                let _ = shutdown_state.store.recover_interrupted_runs().await;
+            }
+        })
         .await
         .map_err(|error| anyhow::anyhow!("服务异常退出: {error}"))?;
 

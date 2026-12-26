@@ -136,22 +136,33 @@ pub fn run(common: &Common) -> anyhow::Result<Report> {
         );
     }
 
-    // 3) 数据库与迁移
+    // 3) 数据库与迁移（只读体检：绝不写库，只读比对 schema 版本）
     match wc_store::Db::open(&paths.db_file) {
         Ok(db) => {
-            let outcome = db.run_sync(|conn| {
-                wc_store::migrations::ensure_compatible(conn)?;
-                wc_store::migrations::apply(conn)?;
-                wc_store::migrations::current_version(conn)
-            });
-            match outcome {
-                Ok(version) => report.push(
+            let expected = wc_store::migrations::LATEST_VERSION;
+            match db.run_sync(|conn| wc_store::migrations::current_version(conn)) {
+                Ok(version) if version == expected => report.push(
                     "database",
                     Status::Pass,
                     format!(
-                        "{} (schema v{version}, 期望 v{})",
-                        paths.db_file.display(),
-                        wc_store::migrations::LATEST_VERSION
+                        "{} (schema v{version}, 期望 v{expected})",
+                        paths.db_file.display()
+                    ),
+                ),
+                Ok(0) => report.push(
+                    "database",
+                    Status::Warn,
+                    format!(
+                        "{} 尚未初始化（schema v0）；首次运行 serve 会自动迁移到 v{expected}",
+                        paths.db_file.display()
+                    ),
+                ),
+                Ok(version) => report.push(
+                    "database",
+                    Status::Fail,
+                    format!(
+                        "{} schema v{version} 与程序期望的 v{expected} 不一致；请先运行服务或迁移命令升级",
+                        paths.db_file.display()
                     ),
                 ),
                 Err(error) => report.push("database", Status::Fail, error.to_string()),
@@ -321,7 +332,20 @@ pub fn run(common: &Common) -> anyhow::Result<Report> {
     // 9.5) 运行时配置体检（0.2.0）：坏规则 / 非法范围 / 悬空绑定 / 关键角色缺失
     match wc_store::Db::open(&paths.db_file) {
         Ok(db) => {
-            let _ = db.run_sync(wc_store::migrations::apply);
+            let version = db
+                .run_sync(|conn| wc_store::migrations::current_version(conn))
+                .unwrap_or(0);
+            if version != wc_store::migrations::LATEST_VERSION {
+                report.push(
+                    "config_issues",
+                    Status::Warn,
+                    format!(
+                        "数据库 schema v{version} 不是最新 v{}，跳过运行时配置体检（请先升级）",
+                        wc_store::migrations::LATEST_VERSION
+                    ),
+                );
+                return Ok(report);
+            }
             let store = wc_store::SqliteStore::new(db);
             match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -397,7 +421,8 @@ mod tests {
         let report = run(&common_for(dir.path())).unwrap();
         assert!(!report.failed(), "{:?}", report.checks);
         assert_eq!(report.get("home").unwrap().status, Status::Pass);
-        assert_eq!(report.get("database").unwrap().status, Status::Pass);
+        // 只读体检不会写库迁移：空库报告 Warn 而不是擅自建表
+        assert_eq!(report.get("database").unwrap().status, Status::Warn);
         // 首次启动前密钥还没生成：WARN 而不是 FAIL
         assert_eq!(report.get("secret_key").unwrap().status, Status::Warn);
         // 仓库根有 web/ 时是 PASS，否则 WARN；两者都不算失败
