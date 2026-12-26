@@ -133,7 +133,9 @@ export function mountTools(root) {
   probeButton.type = "button";
   const cmdRow = el("div", "form-actions");
   const cmdField = el("div", "field wide");
-  const cmdFieldInner = el("div", "composer-actions");
+  const cmdFieldInner = el("div", "composer-actions cli-cmd-row");
+  cliCommand.style.flex = "1";
+  cliCommand.style.minWidth = "0";
   cmdFieldInner.append(cliCommand, browseButton, probeButton);
   cmdField.append(el("span", null, "命令 / 可执行文件路径"), cmdFieldInner);
   const cliArgs = document.createElement("input");
@@ -162,21 +164,21 @@ export function mountTools(root) {
   cliParams.placeholder = '参数 schema（JSON，可留空 = {"type":"object","properties":{}}）；点「自动识别」自动生成';
   cliForm.append(
     fieldOf("工具名", cliName),
+    fieldOf("风险档", cliRisk),
+    fieldOf("写到哪", cliScope),
     cmdField,
     subField,
     fieldOf("参数模板（argv）", cliArgs, true),
     fieldOf("说明", cliDescription, true),
-    fieldOf("风险档", cliRisk),
-    fieldOf("写到哪", cliScope),
     fieldOf("参数 schema", cliParams, true),
   );
-  const cliActions = el("div", "form-actions");
+  const cliActions = el("div", "form-actions full");
   const cliSave = el("button", "primary", "保存 CLI-tool");
   cliSave.type = "submit";
   cliActions.append(cliSave);
   cliForm.append(cliActions);
   const cliNotice = el("div");
-  const probePreview = el("pre");
+  const probePreview = el("pre", "code-block");
   probePreview.hidden = true;
   cliCard.append(cliForm, cliNotice, probePreview);
   container.append(cliCard);

@@ -58,9 +58,13 @@ function renderRoute(route) {
 async function showVersion() {
   try {
     const version = await api.version();
+    const nameNode = document.getElementById("brand-name");
     const node = document.getElementById("version");
+    if (nameNode) {
+      nameNode.textContent = `wind-chalk v${version.version}`;
+    }
     if (node) {
-      node.textContent = `v${version.version} · schema v${version.schema_version}`;
+      node.textContent = `schema v${version.schema_version}`;
     }
   } catch (error) {
     console.error("version failed", error);

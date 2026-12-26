@@ -1,6 +1,7 @@
-/* 计划与证据视图（M3）：节点状态/验收/judge 结论、证据列表与原文、导出归档。 */
+/* 计划与证据视图（M3）：节点执行状态/耗时/结果摘要与失败原因、资产锚点、事实血缘、覆盖度、证据与导出。 */
 
 import { api } from "../api.js";
+import { buildSessionGraph, createRelationGraph } from "./relation_graph.js";
 
 const STATUS_LABELS = {
   pending: "待执行",
@@ -9,32 +10,13 @@ const STATUS_LABELS = {
   done: "完成",
   failed: "失败",
   skipped: "跳过",
-  superseded: "已废弃",
 };
 
-function acceptanceText(acceptanceJson) {
-  if (!acceptanceJson) {
-    return "（无验收）";
-  }
-  try {
-    const acceptance = JSON.parse(acceptanceJson);
-    if (acceptance.kind === "command") {
-      const expect = acceptance.expect_exit ?? 0;
-      const stdout = acceptance.stdout_contains ? ` 且输出含 ${acceptance.stdout_contains}` : "";
-      return `命令退出码 ${expect}${stdout}：${acceptance.command}`;
-    }
-    if (acceptance.kind === "artifact") {
-      const min = acceptance.min_bytes ? `（≥ ${acceptance.min_bytes} 字节）` : "";
-      return `产物存在${min}：${acceptance.path}`;
-    }
-    if (acceptance.kind === "manual") {
-      return "人工/judge 语义判定";
-    }
-    return "待后续节点或人工";
-  } catch {
-    return acceptanceJson;
-  }
-}
+const FACT_KIND_LABELS = {
+  fact: "已确认",
+  negative: "已否定",
+  finding: "发现",
+};
 
 function intentText(intentJson) {
   if (!intentJson) {
@@ -51,20 +33,6 @@ function intentText(intentJson) {
     return parts.length ? parts.join("；") : null;
   } catch {
     return intentJson;
-  }
-}
-
-function verdictSummary(verdictJson) {
-  if (!verdictJson) {
-    return null;
-  }
-  try {
-    const verdict = JSON.parse(verdictJson);
-    const refs = (verdict.evidence_refs ?? []).map((id) => `[${id}]`).join(" ");
-    const flag = verdict.passed ? "通过" : verdict.verified ? "未通过" : "未验证";
-    return `${flag}（${verdict.source}）${verdict.reason ?? ""} ${refs}`.trim();
-  } catch {
-    return verdictJson;
   }
 }
 
@@ -88,9 +56,12 @@ export function mountPlan(root, options) {
   const back = document.createElement("a");
   back.href = `#/chat/${encodeURIComponent(sessionId)}`;
   back.textContent = "← 回到会话";
+  const assetsLink = document.createElement("a");
+  assetsLink.href = "#/assets";
+  assetsLink.textContent = "资产管理";
   const hint = document.createElement("span");
   hint.className = "hint";
-  actions.append(refresh, exportButton, back, hint);
+  actions.append(refresh, exportButton, back, assetsLink, hint);
   head.append(title, actions);
 
   const planCard = document.createElement("section");
@@ -100,19 +71,21 @@ export function mountPlan(root, options) {
   const planBox = document.createElement("div");
   planCard.append(planTitle, planBox);
 
-  const revisionCard = document.createElement("section");
-  revisionCard.className = "card";
-  const revisionTitle = document.createElement("h3");
-  revisionTitle.textContent = "重规划记录";
-  const revisionBox = document.createElement("div");
-  revisionCard.append(revisionTitle, revisionBox);
+  const factCard = document.createElement("section");
+  factCard.className = "card";
+  const factTitle = document.createElement("h3");
+  factTitle.textContent = "事实、血缘与锚点";
+  const factBox = document.createElement("div");
+  factCard.append(factTitle, factBox);
 
-  const evalCard = document.createElement("section");
-  evalCard.className = "card";
-  const evalTitle = document.createElement("h3");
-  evalTitle.textContent = "验收记录";
-  const evalBox = document.createElement("div");
-  evalCard.append(evalTitle, evalBox);
+  const coverageCard = document.createElement("section");
+  coverageCard.className = "card";
+  const coverageTitle = document.createElement("h3");
+  coverageTitle.textContent = "资产覆盖视图";
+  const coverageBox = document.createElement("div");
+  coverageCard.append(coverageTitle, coverageBox);
+
+  const relationGraph = createRelationGraph();
 
   const evidenceCard = document.createElement("section");
   evidenceCard.className = "card";
@@ -121,10 +94,22 @@ export function mountPlan(root, options) {
   const evidenceBox = document.createElement("div");
   evidenceCard.append(evidenceTitle, evidenceBox);
 
-  container.append(head, planCard, revisionCard, evalCard, evidenceCard);
+  container.append(head, planCard, relationGraph.element, factCard, coverageCard, evidenceCard);
   root.append(container);
 
-  function renderPlan(plan) {
+  function durationText(startedAt, finishedAt) {
+    if (!startedAt) return null;
+    const start = Date.parse(startedAt);
+    if (Number.isNaN(start)) return null;
+    const end = finishedAt ? Date.parse(finishedAt) : Date.now();
+    if (Number.isNaN(end)) return null;
+    const seconds = Math.max(0, Math.round((end - start) / 1000));
+    if (seconds < 60) return `${seconds}s`;
+    const minutes = Math.floor(seconds / 60);
+    return `${minutes}m${seconds % 60}s`;
+  }
+
+  function renderPlan(plan, exploration) {
     planBox.textContent = "";
     if (!plan) {
       const empty = document.createElement("div");
@@ -135,26 +120,51 @@ export function mountPlan(root, options) {
     }
     const objective = document.createElement("p");
     objective.textContent = `目标：${plan.objective} · 状态：${plan.status} · revision ${plan.revision}`;
+    objective.style.whiteSpace = "pre-wrap";
     planBox.append(objective);
-    for (const node of plan.nodes) {
+    if (plan.analysis) {
+      const analysisTitle = document.createElement("div");
+      analysisTitle.className = "hint";
+      analysisTitle.textContent = "规划分析";
+      const analysis = document.createElement("p");
+      analysis.className = "plan-detail";
+      analysis.style.margin = "4px 0 10px";
+      analysis.textContent = String(plan.analysis);
+      planBox.append(analysisTitle, analysis);
+    }
+    const factsByNode = new Map();
+    for (const fact of exploration?.facts ?? []) {
+      if (!fact.node_key) continue;
+      if (!factsByNode.has(fact.node_key)) factsByNode.set(fact.node_key, []);
+      factsByNode.get(fact.node_key).push(fact);
+    }
+    const nodesTitle = document.createElement("div");
+    nodesTitle.className = "hint";
+    nodesTitle.textContent = `计划节点（${plan.nodes?.length ?? 0}）`;
+    planBox.append(nodesTitle);
+    for (const node of plan.nodes ?? []) {
       const row = document.createElement("div");
       row.className = "profile-row";
       const name = document.createElement("span");
       name.className = "name";
-      name.textContent = `${node.node_key} · ${node.kind}`;
+      name.textContent = node.node_key;
       const status = document.createElement("span");
       status.className = `badge ${node.status === "done" ? "ok" : node.status === "failed" ? "failed" : node.status === "running" ? "running" : ""}`;
       status.textContent = STATUS_LABELS[node.status] ?? node.status;
       const detail = document.createElement("span");
-      detail.className = "tag";
-      const parts = [
-        node.title,
-        acceptanceText(node.acceptance_json),
-        `尝试 ${node.attempts}`,
-      ];
+      detail.className = "rule-detail plan-detail";
+      const parts = [node.title, `尝试 ${node.attempts ?? 0}`];
+      const duration = durationText(node.started_at, node.finished_at);
+      if (duration) {
+        parts.push(`耗时 ${duration}`);
+      } else if (node.started_at) {
+        parts.push(`开始 ${node.started_at}`);
+      }
+      if (node.finished_at) parts.push(`结束 ${node.finished_at}`);
       if (node.depends_on?.length) {
         parts.push(`依赖 ${node.depends_on.join(",")}`);
       }
+      if (node.tool_hint) parts.push(`工具提示 ${node.tool_hint}`);
       const intent = intentText(node.intent_json);
       if (intent) {
         parts.push(`意图：${intent}`);
@@ -162,9 +172,11 @@ export function mountPlan(root, options) {
       if (node.asset_ids?.length) {
         parts.push(`锚定资产 ${node.asset_ids.join(",")}`);
       }
-      const verdict = verdictSummary(node.verdict_json);
-      if (verdict) {
-        parts.push(`判定：${verdict}`);
+      const nodeFacts = factsByNode.get(node.node_key) ?? [];
+      if (nodeFacts.length) {
+        const latest = nodeFacts[nodeFacts.length - 1];
+        const text = String(latest.content ?? "").replace(/\s+/g, " ").trim();
+        parts.push(`${node.status === "failed" ? "失败/结果摘要" : "结果摘要"}：${text.length > 220 ? `${text.slice(0, 220)}…` : text}`);
       }
       detail.textContent = parts.join(" · ");
       row.append(name, status, detail);
@@ -172,70 +184,102 @@ export function mountPlan(root, options) {
     }
   }
 
-  function renderRevisions(revisions) {
-    revisionBox.textContent = "";
-    if (!revisions?.length) {
+  function renderFacts(exploration) {
+    factBox.textContent = "";
+    const facts = exploration?.facts ?? [];
+    const edges = exploration?.edges ?? [];
+    const anchors = exploration?.anchors ?? [];
+    if (!facts.length && !edges.length) {
       const empty = document.createElement("div");
       empty.className = "empty";
-      empty.textContent = "还没有重规划记录（目标未达成且开启 planning.max_loops 时会出现）。";
-      revisionBox.append(empty);
+      empty.textContent =
+        "还没有探索事实（节点终态会自动沉淀结果事实；模型可用 record_fact 追加已确认/已否定情报）。";
+      factBox.append(empty);
       return;
     }
-    for (const row of revisions) {
-      const line = document.createElement("div");
-      line.className = "profile-row";
+    const summary = document.createElement("p");
+    summary.textContent = `事实 ${facts.length} 条 · 血缘边 ${edges.length} 条 · 资产锚点 ${anchors.length} 个`;
+    factBox.append(summary);
+    for (const fact of facts) {
+      const row = document.createElement("div");
+      row.className = "profile-row";
       const name = document.createElement("span");
       name.className = "name";
-      name.textContent = `revision ${row.revision}`;
+      name.textContent = fact.id;
       const badge = document.createElement("span");
-      badge.className = "badge";
-      badge.textContent = `第 ${row.loop_count} 轮`;
+      badge.className = `badge ${fact.kind === "fact" || fact.kind === "finding" ? "ok" : ""}`;
+      badge.textContent = FACT_KIND_LABELS[fact.kind] ?? fact.kind;
       const detail = document.createElement("span");
-      detail.className = "tag";
-      const parts = [row.reason];
-      if (row.gaps?.length) {
-        parts.push(`gaps：${row.gaps.join("；")}`);
-      }
-      if (row.changes_json) {
-        try {
-          const changes = JSON.parse(row.changes_json);
-          const added = (changes.added ?? []).join(",") || "无";
-          const dropped = (changes.dropped ?? []).join(",") || "无";
-          const modified = (changes.modified ?? []).join(",") || "无";
-          parts.push(`新增 ${added} · 修改 ${modified} · 废弃 ${dropped}`);
-        } catch {
-          parts.push(row.changes_json);
-        }
-      }
+      detail.className = "rule-detail plan-detail";
+      const parts = [fact.content];
+      if (fact.node_key) parts.push(`节点 ${fact.node_key}`);
+      if (fact.asset_ids?.length) parts.push(`资产 ${fact.asset_ids.join(",")}`);
+      if (fact.evidence_ids?.length) parts.push(`证据 ${fact.evidence_ids.join(",")}`);
       detail.textContent = parts.join(" · ");
-      line.append(name, badge, detail);
-      revisionBox.append(line);
+      row.append(name, badge, detail);
+      factBox.append(row);
+    }
+    if (edges.length) {
+      const lineageTitle = document.createElement("p");
+      lineageTitle.textContent = "血缘关系";
+      factBox.append(lineageTitle);
+      for (const edge of edges.slice(0, 60)) {
+        const line = document.createElement("div");
+        line.className = "profile-row";
+        const name = document.createElement("span");
+        name.className = "name";
+        name.textContent = `${edge.src_type}:${edge.src_id}`;
+        const rel = document.createElement("span");
+        rel.className = "badge";
+        rel.textContent = edge.rel;
+        const detail = document.createElement("span");
+        detail.className = "rule-detail plan-detail";
+        detail.textContent = `→ ${edge.dst_type}:${edge.dst_id}`;
+        line.append(name, rel, detail);
+        factBox.append(line);
+      }
     }
   }
 
-  function renderEvaluations(evaluations) {
-    evalBox.textContent = "";
-    if (!evaluations?.length) {
+  function renderCoverage(exploration) {
+    coverageBox.textContent = "";
+    const coverage = exploration?.coverage;
+    const assets = coverage?.assets ?? [];
+    if (!assets.length) {
       const empty = document.createElement("div");
       empty.className = "empty";
-      empty.textContent = "还没有验收记录。";
-      evalBox.append(empty);
+      empty.textContent =
+        "还没有授权资产：在会话头「资产组」绑定资产组（资产与资产组在「资产管理」页维护），或用 asset_upsert 登记目标资产后按锚点统计覆盖度。";
+      coverageBox.append(empty);
       return;
     }
-    for (const row of evaluations) {
-      const line = document.createElement("div");
-      line.className = "profile-row";
+    const summary = document.createElement("p");
+    summary.textContent = `覆盖 ${coverage.covered}/${coverage.assets_total}（${Math.round(coverage.coverage_percent ?? 0)}%）· 未覆盖 ${coverage.uncovered}`;
+    coverageBox.append(summary);
+    for (const asset of assets) {
+      const row = document.createElement("div");
+      row.className = "profile-row";
       const name = document.createElement("span");
       name.className = "name";
-      name.textContent = row.task_id ?? row.criterion_id ?? "-";
+      name.textContent = `${asset.kind} · ${asset.value}`;
       const badge = document.createElement("span");
-      badge.className = `badge ${row.passed ? "ok" : "failed"}`;
-      badge.textContent = row.passed ? "通过" : "未通过";
+      badge.className = `badge ${asset.covered ? "ok" : "failed"}`;
+      badge.textContent = asset.covered ? "已覆盖" : "未覆盖";
       const detail = document.createElement("span");
-      detail.className = "tag";
-      detail.textContent = `${row.source} · ${row.reason ?? ""} · 证据 ${(row.evidence_refs ?? []).join(",") || "无"}`;
-      line.append(name, badge, detail);
-      evalBox.append(line);
+      detail.className = "rule-detail plan-detail";
+      const parts = [];
+      if (asset.tested_by?.length) {
+        parts.push(`被测节点 ${asset.tested_by.join(",")}`);
+      } else {
+        parts.push("无锚定节点");
+      }
+      parts.push(`事实 ${asset.facts_count ?? 0}（否定 ${asset.negative_count ?? 0}）`);
+      parts.push(`发现 ${asset.findings_count ?? 0}`);
+      if (asset.traffic) parts.push("有流量");
+      if (asset.evidence) parts.push("有证据");
+      detail.textContent = parts.join(" · ");
+      row.append(name, badge, detail);
+      coverageBox.append(row);
     }
   }
 
@@ -244,7 +288,7 @@ export function mountPlan(root, options) {
     if (!evidence?.length) {
       const empty = document.createElement("div");
       empty.className = "empty";
-      empty.textContent = "还没有证据（验收命令/产物会写进证据库）。";
+      empty.textContent = "还没有证据（工具输出/产物会写进证据库）。";
       evidenceBox.append(empty);
       return;
     }
@@ -258,8 +302,8 @@ export function mountPlan(root, options) {
       kind.className = "badge";
       kind.textContent = row.kind;
       const detail = document.createElement("span");
-      detail.className = "tag";
-      detail.textContent = `${row.sha256.slice(0, 12)}… · ${row.bytes} 字节 · 引用 ${row.ref_count}`;
+      detail.className = "rule-detail plan-detail";
+      detail.textContent = `${row.sha256.slice(0, 12)}… · ${row.bytes} 字节${row.mime ? ` · ${row.mime}` : ""}${row.run_id ? ` · 运行 ${row.run_id}` : ""}`;
       const view = document.createElement("a");
       view.href = `/api/evidence/${encodeURIComponent(row.id)}/raw`;
       view.target = "_blank";
@@ -280,15 +324,18 @@ export function mountPlan(root, options) {
 
   async function load() {
     try {
-      const [planPayload, evidencePayload] = await Promise.all([
+      const [planPayload, evidencePayload, explorationPayload, boardPayload] = await Promise.all([
         api.sessionPlan(sessionId),
         api.sessionEvidence(sessionId),
+        api.sessionExploration(sessionId),
+        api.board(sessionId).catch(() => null),
       ]);
-      renderPlan(planPayload.plan);
-      renderRevisions(planPayload.revisions ?? []);
-      renderEvaluations(planPayload.evaluations);
+      renderPlan(planPayload.plan, explorationPayload);
+      relationGraph.render(buildSessionGraph(explorationPayload, planPayload, boardPayload, sessionId));
+      renderFacts(explorationPayload);
+      renderCoverage(explorationPayload);
       renderEvidence(evidencePayload.evidence);
-      hint.textContent = `压缩记录 ${planPayload.compactions?.length ?? 0} 条`;
+      hint.textContent = `压缩记录 ${planPayload.compactions?.length ?? 0} 条 · 事实 ${explorationPayload.facts?.length ?? 0} 条`;
     } catch (error) {
       hint.textContent = `加载失败：${error.message}`;
     }

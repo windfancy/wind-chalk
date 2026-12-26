@@ -187,6 +187,12 @@ export function mountModels(root) {
       num_ctx: add("num_ctx", "params.num_ctx（本地建议填写）", numberInput()),
       cache: add("cache", "caps.cache（前缀缓存）", selectInput(CACHE_MODES)),
       thinking: add("thinking", "思考链强度", selectInput(THINKING_LEVELS)),
+      // 计价字段（每 1M token，币种默认 USD）：输入缓存命中 / 输入未命中缓存 / 缓存写入 / 输出
+      pricing_currency: add("pricing_currency", "计价币种", textInput("USD")),
+      pricing_input_cache_hit: add("pricing_input_cache_hit", "单价：输入·缓存命中（/1M）", numberInput("0.07")),
+      pricing_input_cache_miss: add("pricing_input_cache_miss", "单价：输入·未命中缓存（/1M）", numberInput("0.27")),
+      pricing_cache_write: add("pricing_cache_write", "单价：缓存写入（/1M）", numberInput("0.27")),
+      pricing_output: add("pricing_output", "单价：输出（/1M）", numberInput("1.10")),
     };
     return { all, ...inputs };
   }
@@ -317,6 +323,7 @@ export function mountModels(root) {
       if (rawField === "params.num_ctx") key = "num_ctx";
       if (rawField === "caps.cache") key = "cache";
       if (rawField === "caps.thinking") key = "thinking";
+      if (rawField.startsWith("pricing.")) key = rawField.replace(".", "_");
       if (!fieldByName(key)) key = rawField;
       errors[key] = problem.message;
     }
@@ -367,6 +374,31 @@ export function mountModels(root) {
     } else if (view.editingId != null) {
       body.thinking = null;
     }
+    // 计价字段：全部留空 = 不自定义（按内置目录价估算）；填了任一价即可保存
+    const pricing = {
+      currency: fields.pricing_currency.value.trim() || "USD",
+    };
+    let hasPricing = false;
+    for (const [field, key] of [
+      [fields.pricing_input_cache_hit, "input_cache_hit"],
+      [fields.pricing_input_cache_miss, "input_cache_miss"],
+      [fields.pricing_cache_write, "cache_write"],
+      [fields.pricing_output, "output"],
+    ]) {
+      const raw = field.value.trim();
+      if (raw !== "") {
+        const value = Number(raw);
+        if (Number.isFinite(value) && value >= 0) {
+          pricing[key] = value;
+          hasPricing = true;
+        }
+      }
+    }
+    if (hasPricing) {
+      body.pricing = pricing;
+    } else if (view.editingId != null) {
+      body.pricing = null;
+    }
     body.enabled = true;
     return body;
   }
@@ -375,6 +407,8 @@ export function mountModels(root) {
     view.editingId = profile ? profile.id : null;
     clearFieldErrors();
     fields.name.value = profile?.name ?? "";
+    // 名称被角色绑定/会话绑定/激活列表按字符串引用：编辑时禁止改名。
+    fields.name.disabled = Boolean(profile);
     fields.protocol.value = profile?.protocol ?? "openai";
     fields.preset.value = profile?.preset ?? "";
     fields.base_url.value = profile?.base_url ?? "";
@@ -388,7 +422,12 @@ export function mountModels(root) {
     fields.num_ctx.value = profile?.params?.num_ctx ?? "";
     fields.cache.value = profile?.caps?.cache ?? "automatic";
     fields.thinking.value = profile?.thinking ?? "";
-    formTitle.textContent = profile ? `编辑模型：${profile.name}` : "新增 / 编辑模型";
+    fields.pricing_currency.value = profile?.pricing?.currency ?? "USD";
+    fields.pricing_input_cache_hit.value = profile?.pricing?.input_cache_hit ?? "";
+    fields.pricing_input_cache_miss.value = profile?.pricing?.input_cache_miss ?? "";
+    fields.pricing_cache_write.value = profile?.pricing?.cache_write ?? "";
+    fields.pricing_output.value = profile?.pricing?.output ?? "";
+    formTitle.textContent = profile ? `编辑模型：${profile.name}（名称不可修改）` : "新增 / 编辑模型";
     if (profile?.has_key) {
       formHint.textContent = "该 profile 已存有密钥（留空表示保持原密钥）";
     } else {
@@ -429,7 +468,11 @@ export function mountModels(root) {
       name.textContent = profile.name;
       const detail = document.createElement("span");
       detail.className = "tag";
-      detail.textContent = `${profile.model} @ ${profile.base_url}${profile.has_key ? " · 已存密钥" : " · 无密钥"}${profile.thinking ? ` · 思考链=${profile.thinking}` : ""}`;
+      const pricing = profile.pricing;
+      const pricingText = pricing && (pricing.input_cache_miss != null || pricing.output != null)
+        ? ` · 计价(${pricing.currency || "USD"}/1M)：未命中 ${pricing.input_cache_miss ?? "-"} / 命中 ${pricing.input_cache_hit ?? "-"} / 缓存写 ${pricing.cache_write ?? "-"} / 输出 ${pricing.output ?? "-"}`
+        : " · 计价：未定价（成本不估算）";
+      detail.textContent = `${profile.model} @ ${profile.base_url}${profile.has_key ? " · 已存密钥" : " · 无密钥"}${profile.thinking ? ` · 思考链=${profile.thinking}` : ""}${pricingText}`;
       const isActive = view.activeNames.includes(profile.name);
       const active = document.createElement("span");
       active.className = "badge";
@@ -493,7 +536,17 @@ export function mountModels(root) {
       remove.textContent = "删除";
       remove.addEventListener("click", async () => {
         await guard(async () => {
-          await api.deleteProfile(profile.id);
+          try {
+            await api.deleteProfile(profile.id);
+          } catch (error) {
+            if (error?.status !== 409) {
+              throw error;
+            }
+            if (!window.confirm(`${error.message}\n\n是否一键解绑所有角色/会话引用并删除「${profile.name}」？`)) {
+              return;
+            }
+            await api.deleteProfileCascade(profile.id);
+          }
           view.notice = { kind: "ok", text: `已删除 ${profile.name}` };
           if (view.editingId === profile.id) {
             fillForm(null);

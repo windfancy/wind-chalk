@@ -2,6 +2,7 @@
  * 新增页面：在 ROUTES 加一条（name / nav / parse / mount）+ 在 index.html 加对应导航链接。 */
 
 import { mountAppearance } from "./views/appearance.js";
+import { mountAssets } from "./views/assets.js";
 import { mountBoard } from "./views/board.js";
 import { mountChannelPage } from "./views/channel_page.js";
 import { mountChat } from "./views/chat.js";
@@ -96,6 +97,12 @@ export const ROUTES = [
     nav: "replay",
     parse: (parts) => ({ runId: decode(parts[1]) }),
     mount: (root, route) => mountReplay(root, { runId: route.runId }),
+  },
+  {
+    name: "assets",
+    nav: "assets",
+    parse: () => ({}),
+    mount: (root) => mountAssets(root),
   },
   {
     name: "plan",

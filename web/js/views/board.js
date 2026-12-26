@@ -1,7 +1,7 @@
 /* 任务白板 / 多智能体执行监测（#/tasks 或 #/tasks/:sessionId）：
  * - 多智能体监测：每个角色的绑定模型链、活跃状态、任务统计、当前任务；执行器可见的已启用工具列表
  * - 子代理面板（board_subagents.js）：派发表单 + 子代理卡片 + 查看过程
- * - 任务区（board_tasks.js）：添加任务、任务白板列（下发/验收/驳回/删除）、数据共享（只读看板）
+ * - 任务区（board_tasks.js）：添加任务、任务胶囊墙（点「详情」查看与操作）、数据共享（只读看板）
  * - finding 的审核 / POE / 重测在「审批工作台」（review.js）
  */
 
@@ -16,7 +16,7 @@ export function mountBoard(root, options = {}) {
   const container = preparePage(
     root,
     "任务白板",
-    "任务看板 + 多智能体执行监测：任务分解 / 下发 / 状态更新 / 验收；子代理并行执行；下方「数据共享（只读看板）」展示事实与证据，审核 / POE / 重测在「审批工作台」。",
+    "任务胶囊墙 + 多智能体执行监测：任务分解 / 下发 / 状态更新（done 表示执行完成，不等同漏洞审核通过）；点击胶囊「详情」查看并操作；子代理并行执行；下方「数据共享（只读看板）」展示事实与证据，审核 / POE / 重测在「审批工作台」。",
   );
 
   const state = {
@@ -90,7 +90,8 @@ export function mountBoard(root, options = {}) {
     for (const session of state.sessions) {
       const option = document.createElement("option");
       option.value = session.id;
-      option.textContent = `${session.title || session.id}（${session.id}）`;
+      const archived = session.archived_at ? " · 已归档" : "";
+      option.textContent = `${session.title || session.id}（${session.id}）${archived}`;
       sessionSelect.append(option);
     }
     if (state.sessionId) {
@@ -126,7 +127,7 @@ export function mountBoard(root, options = {}) {
         el(
           "div",
           "agent-tasks",
-          `任务：分配 ${tasks.assigned ?? 0} · 进行中 ${tasks.in_progress ?? 0} · 待验收 ${tasks.review ?? 0} · 已验收 ${tasks.done ?? 0} · 失败 ${tasks.failed ?? 0}`,
+          `任务：分配 ${tasks.assigned ?? 0} · 进行中 ${tasks.in_progress ?? 0} · 执行完成 ${tasks.done ?? 0} · 失败 ${tasks.failed ?? 0} · 已跳过 ${tasks.skipped ?? 0}`,
         ),
       );
       if (agent.current_task) {
@@ -192,7 +193,8 @@ export function mountBoard(root, options = {}) {
 
   async function loadSessions() {
     try {
-      const payload = await api.listSessions();
+      // 白板要能回看历史：包含已归档会话（归档只限制继续运行，不限制查看）。
+      const payload = await api.listSessions("all", 200);
       state.sessions = payload.sessions ?? [];
       if (state.sessionId && !state.sessions.some((session) => session.id === state.sessionId)) {
         state.sessions.unshift({ id: state.sessionId, title: state.sessionId });

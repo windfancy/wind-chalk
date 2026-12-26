@@ -73,11 +73,20 @@ export const api = {
   health: () => request("GET", "/api/health"),
   version: () => request("GET", "/api/version"),
 
-  listSessions: () => request("GET", "/api/sessions?limit=100"),
+  listSessions: (archived = 0, limit = 100) =>
+    request("GET", `/api/sessions?limit=${limit}&archived=${encodeURIComponent(String(archived))}`),
   createSession: (body) => request("POST", "/api/sessions", body ?? {}),
   getSession: (id) => request("GET", `/api/sessions/${encodeURIComponent(id)}`),
   renameSession: (id, title) => request("PATCH", `/api/sessions/${encodeURIComponent(id)}`, { title }),
+  archiveSession: (id) => request("POST", `/api/sessions/${encodeURIComponent(id)}/archive`, {}),
+  unarchiveSession: (id) => request("POST", `/api/sessions/${encodeURIComponent(id)}/unarchive`, {}),
+  setSessionWorkspace: (id, workspaceId) =>
+    request("PUT", `/api/sessions/${encodeURIComponent(id)}/workspace`, { workspace_id: workspaceId }),
   deleteSession: (id) => request("DELETE", `/api/sessions/${encodeURIComponent(id)}`),
+  workspaces: () => request("GET", "/api/workspaces"),
+  createWorkspace: (body) => request("POST", "/api/workspaces", body),
+  updateWorkspace: (id, body) => request("PATCH", `/api/workspaces/${id}`, body),
+  deleteWorkspace: (id) => request("DELETE", `/api/workspaces/${id}`),
 
   messages: (id, limit = 200) =>
     request("GET", `/api/sessions/${encodeURIComponent(id)}/messages?limit=${limit}`),
@@ -88,6 +97,8 @@ export const api = {
       { content, attachments },
       { timeoutMs: 120000 },
     ),
+  regenerateReport: (id) =>
+    request("POST", `/api/sessions/${encodeURIComponent(id)}/report`, {}),
   cancel: (id) => request("POST", `/api/sessions/${encodeURIComponent(id)}/cancel`, {}),
   steer: (id, content) => request("POST", `/api/sessions/${encodeURIComponent(id)}/steer`, { content }),
   followup: (id, content) => request("POST", `/api/sessions/${encodeURIComponent(id)}/followup`, { content }),
@@ -106,6 +117,7 @@ export const api = {
   createProfile: (body) => request("POST", "/api/model-profiles", body),
   updateProfile: (id, body) => request("PATCH", `/api/model-profiles/${id}`, body),
   deleteProfile: (id) => request("DELETE", `/api/model-profiles/${id}`),
+  deleteProfileCascade: (id) => request("DELETE", `/api/model-profiles/${id}/cascade`),
   activateProfile: (id) => request("POST", `/api/model-profiles/${id}/activate`, {}),
   deactivateProfile: (id) => request("DELETE", `/api/model-profiles/${id}/activate`),
   board: (sessionId) => request("GET", `/api/sessions/${encodeURIComponent(sessionId)}/board`),
@@ -120,6 +132,44 @@ export const api = {
   roles: () => request("GET", "/api/roles"),
   putRoles: (bindings) => request("PUT", "/api/roles", { bindings }),
   sessionPlan: (id) => request("GET", `/api/sessions/${encodeURIComponent(id)}/plan`),
+  sessionExploration: (id) => request("GET", `/api/sessions/${encodeURIComponent(id)}/exploration`),
+  assetGraph: (groupIds = []) => {
+    const query = groupIds.length ? `?group_ids=${encodeURIComponent(groupIds.join(","))}` : "";
+    return request("GET", `/api/asset-graph${query}`);
+  },
+  assets: (query = {}) => {
+    const params = new URLSearchParams();
+    if (query.kind) params.set("kind", query.kind);
+    if (query.q) params.set("q", query.q);
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    return request("GET", `/api/assets${suffix}`);
+  },
+  createAsset: (body) => request("POST", "/api/assets", body),
+  updateAsset: (id, body) => request("PATCH", `/api/assets/${encodeURIComponent(id)}`, body),
+  deleteAsset: (id) => request("DELETE", `/api/assets/${encodeURIComponent(id)}`),
+  addAssetFact: (id, body) =>
+    request("POST", `/api/assets/${encodeURIComponent(id)}/facts`, body),
+  deleteAssetFact: (id, factId) =>
+    request(
+      "DELETE",
+      `/api/assets/${encodeURIComponent(id)}/facts/${encodeURIComponent(factId)}`,
+    ),
+  assetGroups: () => request("GET", "/api/asset-groups"),
+  createAssetGroup: (body) => request("POST", "/api/asset-groups", body),
+  updateAssetGroup: (id, body) =>
+    request("PATCH", `/api/asset-groups/${encodeURIComponent(id)}`, body),
+  deleteAssetGroup: (id) =>
+    request("DELETE", `/api/asset-groups/${encodeURIComponent(id)}`),
+  setAssetGroupMembers: (id, assetIds) =>
+    request("PUT", `/api/asset-groups/${encodeURIComponent(id)}/members`, {
+      asset_ids: assetIds,
+    }),
+  sessionAssetGroups: (id) =>
+    request("GET", `/api/sessions/${encodeURIComponent(id)}/asset-groups`),
+  setSessionAssetGroups: (id, groupIds) =>
+    request("PUT", `/api/sessions/${encodeURIComponent(id)}/asset-groups`, {
+      group_ids: groupIds,
+    }),
   sessionEvidence: (id) => request("GET", `/api/sessions/${encodeURIComponent(id)}/evidence`),
   runReplay: (runId) => request("GET", `/api/runs/${encodeURIComponent(runId)}/replay`),
   exportSession: async (id) => {
@@ -222,6 +272,28 @@ export const api = {
   },
   saveSkill: (body) => request("POST", "/api/skills", body),
   saveTemplate: (body) => request("POST", "/api/prompt-templates", body),
+  getSkill: (name, scope, cwd) => {
+    const query = new URLSearchParams();
+    if (scope) query.set("scope", scope);
+    if (cwd) query.set("cwd", cwd);
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request("GET", `/api/skills/${encodeURIComponent(name)}${suffix}`);
+  },
+  updateSkill: (name, body) =>
+    request("PUT", `/api/skills/${encodeURIComponent(name)}`, body),
+  setSkillEnabled: (name, enabled, scope, cwd) =>
+    request("PUT", `/api/skills/${encodeURIComponent(name)}/enabled`, { enabled, scope, cwd }),
+  getTemplate: (name, scope, cwd) => {
+    const query = new URLSearchParams();
+    if (scope) query.set("scope", scope);
+    if (cwd) query.set("cwd", cwd);
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request("GET", `/api/prompt-templates/${encodeURIComponent(name)}${suffix}`);
+  },
+  updateTemplate: (name, body) =>
+    request("PUT", `/api/prompt-templates/${encodeURIComponent(name)}`, body),
+  setTemplateEnabled: (name, enabled, scope, cwd) =>
+    request("PUT", `/api/prompt-templates/${encodeURIComponent(name)}/enabled`, { enabled, scope, cwd }),
   deleteSkill: (name, scope, cwd) => {
     const query = new URLSearchParams();
     if (scope) {
@@ -352,6 +424,11 @@ export const api = {
   saveCustomTool: (body) => request("POST", "/api/custom-tools", body),
   updateFindingVerification: (id, body) =>
     request("PATCH", `/api/findings/${encodeURIComponent(id)}/verification`, body),
+  verifyEvidenceWithModel: (id) =>
+    request("POST", `/api/evidence/${encodeURIComponent(id)}/model-verify`, {}, { timeoutMs: 120000 }),
+  reviewFindingWithModel: (id) =>
+    request("POST", `/api/findings/${encodeURIComponent(id)}/model-review`, {}, { timeoutMs: 120000 }),
+  approverStatus: () => request("GET", "/api/approvals/approver"),
   retestFinding: (id, body = {}) =>
     request("POST", `/api/findings/${encodeURIComponent(id)}/retest`, body),
   findingVerifications: (id) =>

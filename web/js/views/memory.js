@@ -1,4 +1,4 @@
-/* 记忆页：L1 会话摘要 / L2 日摘要 / L3 长期记忆（候选审阅、写事实、实体关系图）。 */
+/* 记忆页：L1 会话摘要 / L2 日摘要 / L3 经验层（候选审阅、锚点跳转、实体关系图）。 */
 
 import { api } from "../api.js";
 
@@ -28,11 +28,23 @@ export function mountMemory(root) {
   const filterCard = document.createElement("section");
   filterCard.className = "card";
   const filterTitle = document.createElement("h3");
-  filterTitle.textContent = "记忆（L1 会话摘要 / L2 日摘要 / L3 长期记忆）";
+  filterTitle.textContent = "记忆（L1 会话摘要 / L2 日摘要 / L3 经验层）";
   const hintLine = document.createElement("p");
   hintLine.className = "hint";
   hintLine.textContent =
-    "一条事实只住一个库：同一句在别的层已有会被拒（请用「移到」换库）。长期候选只有「接受」后才会被召回注入系统提示；编辑长期条目会转回候选。";
+    "定位：探索图是资产/事实/证据的唯一事实源；L3 只存可复用经验（工具用法、误报特征、已否定方向、约定），并锚定资产/证据/授权范围，按范围隔离召回与规划注入。长期候选只有「接受」后才参与召回；编辑会转回候选。";
+  const navLine = document.createElement("div");
+  navLine.className = "composer-actions";
+  for (const [label, href] of [
+    ["资产—事实关系图", "#/assets"],
+    ["任务白板", "#/tasks"],
+    ["审批工作台", "#/review"],
+  ]) {
+    const link = document.createElement("a");
+    link.textContent = label;
+    link.href = href;
+    navLine.append(link);
+  }
 
   const filterRow = document.createElement("div");
   filterRow.className = "form-actions";
@@ -147,6 +159,7 @@ export function mountMemory(root) {
   filterCard.append(
     filterTitle,
     hintLine,
+    navLine,
     filterRow,
     rememberForm,
     relateRow,
@@ -283,6 +296,36 @@ export function mountMemory(root) {
         day.className = "tag";
         day.textContent = entry.day;
         head.append(day);
+      }
+      if (entry.scope_key) {
+        const scopeTag = document.createElement("span");
+        scopeTag.className = "tag";
+        scopeTag.textContent = `授权范围 ${entry.scope_key}`;
+        head.append(scopeTag);
+      }
+      if (Array.isArray(entry.asset_ids) && entry.asset_ids.length > 0) {
+        const assetLink = document.createElement("a");
+        assetLink.className = "tag";
+        assetLink.textContent = `资产 ${entry.asset_ids.join(",")}`;
+        assetLink.href = "#/assets";
+        head.append(assetLink);
+      }
+      if (Array.isArray(entry.evidence_ids) && entry.evidence_ids.length > 0) {
+        for (const evidenceId of entry.evidence_ids) {
+          const evidenceLink = document.createElement("a");
+          evidenceLink.className = "evidence-chip";
+          evidenceLink.textContent = `证据 ${evidenceId}`;
+          evidenceLink.href = `/api/evidence/${encodeURIComponent(evidenceId)}/raw`;
+          evidenceLink.target = "_blank";
+          evidenceLink.rel = "noopener";
+          head.append(evidenceLink);
+        }
+      }
+      if (entry.valid_until) {
+        const until = document.createElement("span");
+        until.className = "tag";
+        until.textContent = `有效至 ${entry.valid_until}`;
+        head.append(until);
       }
 
       const text = document.createElement("pre");

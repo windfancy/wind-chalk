@@ -3,7 +3,6 @@
 export const ROLE_LABELS = {
   planner: "规划器",
   executor: "执行器",
-  judge: "验收器",
   compactor: "压缩器",
   memory: "记忆",
   digest: "消化器",
@@ -13,19 +12,18 @@ export const ROLE_LABELS = {
 export const COLUMNS = [
   { key: "pending", title: "待下发", statuses: ["pending"] },
   { key: "active", title: "进行中", statuses: ["dispatched", "in_progress"] },
-  { key: "review", title: "待验收", statuses: ["review"] },
-  { key: "done", title: "已验收", statuses: ["done"] },
-  { key: "failed", title: "驳回 / 失败", statuses: ["rejected", "failed"] },
+  { key: "done", title: "执行完成", statuses: ["done"] },
+  { key: "failed", title: "失败", statuses: ["failed"] },
+  { key: "skipped", title: "已跳过", statuses: ["skipped"] },
 ];
 
 export const STATUS_LABELS = {
   pending: "待下发",
   dispatched: "已下发",
   in_progress: "进行中",
-  review: "待验收",
-  done: "验收通过",
-  rejected: "已驳回",
+  done: "执行完成",
   failed: "失败",
+  skipped: "已跳过",
 };
 
 export const FINDING_KIND_LABELS = {

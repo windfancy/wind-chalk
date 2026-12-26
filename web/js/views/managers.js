@@ -1,4 +1,4 @@
-/* 管理器与预算页：上下文压缩管理器、预算/限额、记忆管理器、评估与规划管理器、输出处理 + 手动压缩。 */
+/* 管理器与预算页：上下文压缩管理器、预算/限额、记忆管理器、规划管理器、输出处理 + 手动压缩。 */
 
 import { api } from "../api.js";
 import { renderSettingsSections } from "./settings_form.js";
@@ -8,14 +8,14 @@ export function mountManagers(root) {
   const container = preparePage(
     root,
     "管理器与预算",
-    "各管理器（plan / execution / eval 三个上下文管理器共用同一压缩阈值）与运行级预算、循环/记忆/提示资源开关。",
+    "执行上下文管理器、运行级预算、循环/记忆/提示资源开关与计划生成配置。",
   );
 
   renderSettingsSections(container, [
     {
       title: "上下文管理器（统一压缩阈值）",
       hint:
-        "压缩阈值是单一口径：plan / execution / eval 三个管理器各自用「自己的模型窗口 × percent」算阈值，改这一处三边同时生效。",
+        "压缩阈值按「模型上下文窗口 × percent」计算；执行上下文压缩统一使用这一口径，改这一处立即生效。",
       prefixes: ["context.compaction."],
     },
     {
@@ -34,9 +34,9 @@ export function mountManagers(root) {
       prefixes: ["tools.digest", "tools.inline_output_bytes"],
     },
     {
-      title: "规划与验收管理器",
-      hint: "planning.enabled 且 planner 角色可用才生成计划；goal 未达成时按 planning.max_loops 做增量重规划（0=关闭），planning.goal_eval_enabled 控制是否调用 judge 做 goal 级评估；judge.send_evidence_body 控制是否把证据正文交给 judge。",
-      prefixes: ["planning.", "judge.", "executor."],
+      title: "规划管理器",
+      hint: "planning.enabled 且 planner 角色可用才生成工作节点计划；节点执行结果直接作为终态（done/failed/skipped），失败依赖会向下游传播跳过；计划跑完即汇总结束，不自动重规划。",
+      prefixes: ["planning.", "executor."],
     },
     {
       title: "提示资源开关",

@@ -7,7 +7,6 @@ const ROLE_LABELS = {
   planner: "规划（planner）",
   compactor: "压缩（compactor）",
   memory: "记忆（memory）",
-  judge: "验收（judge）",
   digest: "输出预消化（digest）",
   worker: "子执行器（worker，M8 可选）",
 };

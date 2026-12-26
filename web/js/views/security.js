@@ -35,6 +35,15 @@ export function mountSecurity(root) {
     },
   ]);
 
+  // 1.5) approver 模型自动审批（工具调用自动审批 + 证据/finding 建议）
+  renderSettingsSections(container, [
+    {
+      title: "模型自动审批（approver 角色）",
+      hint: "approver 需在「角色编排」显式绑定模型才生效。开启后仅风险不超过上限且置信度达标的工具调用由模型自动放行（decided_by=model）；模型拒绝/低置信/超时回落人工。硬拒规则、目标范围外、强制审批策略始终人工。证据核验与 finding 审核仅给建议并写审计。",
+      prefixes: ["approvals."],
+    },
+  ]);
+
   // 2) 目标范围（结构化列表编辑器 + 命中策略）
   mountTargetScopeCard(container);
 

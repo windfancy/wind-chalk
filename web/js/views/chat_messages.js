@@ -27,6 +27,10 @@ export function createMessageView({ view, messageList, setHint }) {
         continue; // 工具结果在工具卡片里展示
       }
       const text = message.content?.text ?? "";
+      if (message.content?.kind === "run_report" && message.content?.report) {
+        fragment.append(runReportCard(message.content.report, message));
+        continue;
+      }
       if (role === "assistant" && text.trim() === "" && (message.content?.tool_calls?.length ?? 0) > 0) {
         continue; // 纯工具调用的助手消息不单独气泡
       }
@@ -64,7 +68,7 @@ export function createMessageView({ view, messageList, setHint }) {
     }
 
     if (view.progress.length > 0 || view.runFeedback) {
-      fragment.append(progressPanel());
+      fragment.append(progressPanel(view));
     }
 
     for (const approval of view.approvals) {
@@ -234,6 +238,129 @@ export function createMessageView({ view, messageList, setHint }) {
       card.append(pre);
     }
     return card;
+  }
+
+  function runReportCard(report, message) {
+    const card = document.createElement("div");
+    card.className = "report-card";
+    const ok = report.outcome === "completed";
+    const head = document.createElement("div");
+    head.className = "report-head";
+    const title = document.createElement("strong");
+    title.textContent = report.regenerated ? "补生成完成报告" : "完成报告";
+    const badge = document.createElement("span");
+    badge.className = `badge ${ok ? "ok" : "bad"}`;
+    badge.textContent = ok ? "运行完成" : `未成功 · ${report.outcome || "failed"}`;
+    const at = message.created_at ?? message.ts;
+    const time = document.createElement("span");
+    time.className = "time";
+    time.textContent = at ? formatDateTime(at) : "";
+    head.append(title, badge, time);
+    card.append(head);
+
+    const conclusion = document.createElement("div");
+    conclusion.className = "report-conclusion";
+    conclusion.textContent = report.conclusion || "运行已结束";
+    card.append(conclusion);
+
+    if (report.objective) {
+      card.append(elText("hint", `目标：${report.objective}`));
+    }
+    const usage = report.usage ?? {};
+    const plan = report.plan ?? {};
+    const stats = [
+      `轮次 ${report.turns ?? 0}`,
+      `耗时 ${((report.duration_ms ?? 0) / 1000).toFixed(1)}s`,
+      `tokens ${usage.total ?? 0}（入 ${usage.input ?? 0} / 出 ${usage.output ?? 0}）`,
+      `任务 ${plan.done ?? 0}/${plan.total ?? 0} 完成${plan.failed ? ` · ${plan.failed} 失败` : ""}${plan.skipped ? ` · ${plan.skipped} 跳过` : ""}`,
+    ];
+    card.append(elText("hint", stats.join(" · ")));
+
+    if (report.error) {
+      card.append(elText("task-review", `错误：${report.error}`));
+    }
+    if (Array.isArray(report.facts) && report.facts.length > 0) {
+      card.append(elText("report-section-title", `关键事实 / 发现（${report.facts.length}）`));
+      const list = document.createElement("div");
+      list.className = "rule-list";
+      const kindLabels = { fact: "已确认", negative: "已否定", finding: "发现" };
+      for (const fact of report.facts) {
+        const row = document.createElement("div");
+        row.className = "rule-row";
+        row.append(elText("badge", kindLabels[fact.kind] ?? fact.kind));
+        const detail = elText("rule-detail", fact.content);
+        row.append(detail);
+        const meta = [
+          fact.node_key ? `节点 ${fact.node_key}` : null,
+          fact.asset_ids?.length ? `资产 ${fact.asset_ids.join(",")}` : null,
+        ].filter(Boolean).join(" · ");
+        if (meta) row.append(elText("hint", meta));
+        list.append(row);
+      }
+      card.append(list);
+    }
+    if (Array.isArray(report.tasks) && report.tasks.length > 0) {
+      card.append(elText("report-section-title", "任务状态"));
+      const chips = document.createElement("div");
+      chips.className = "report-chips";
+      for (const task of report.tasks) {
+        chips.append(elText(`badge status-badge-${task.status}`, `${task.title} · ${task.status}`));
+      }
+      card.append(chips);
+    }
+    if (Array.isArray(report.evidence_ids) && report.evidence_ids.length > 0) {
+      card.append(elText("report-section-title", `证据（${report.evidence_ids.length}）`));
+      const chips = document.createElement("div");
+      chips.className = "report-chips";
+      for (const id of report.evidence_ids) {
+        const link = document.createElement("a");
+        link.className = "evidence-chip";
+        link.href = `/api/evidence/${encodeURIComponent(id)}/raw`;
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = id;
+        chips.append(link);
+      }
+      card.append(chips);
+    }
+    if (Array.isArray(report.suggestions) && report.suggestions.length > 0) {
+      card.append(elText("report-section-title", "后续建议"));
+      const ul = document.createElement("ul");
+      ul.className = "report-suggestions";
+      for (const text of report.suggestions) {
+        const li = document.createElement("li");
+        li.textContent = text;
+        ul.append(li);
+      }
+      card.append(ul);
+    }
+    const links = document.createElement("div");
+    links.className = "composer-actions";
+    const sid = view.sessionId ? encodeURIComponent(view.sessionId) : "";
+    const navLinks = [
+      ["计划/证据", sid ? `#/plan/${sid}` : "#/"],
+      ["任务白板", sid ? `#/tasks/${sid}` : "#/tasks"],
+      ["资产—事实关系图", sid ? `#/plan/${sid}` : "#/assets"],
+      ["审批工作台", "#/review"],
+    ];
+    if (report.run_id && report.run_id !== "-") {
+      navLinks.push(["运行回放", `#/replay/${encodeURIComponent(report.run_id)}`]);
+    }
+    for (const [label, href] of navLinks) {
+      const link = document.createElement("a");
+      link.textContent = label;
+      link.href = href;
+      links.append(link);
+    }
+    card.append(links);
+    return card;
+  }
+
+  function elText(className, text) {
+    const node = document.createElement("div");
+    node.className = className;
+    node.textContent = text;
+    return node;
   }
 
   return { renderMessages, answerQuestion };

@@ -19,19 +19,20 @@ export function mountSettings(root) {
 
   // 刷新回调集合：数据卡片操作与设置表单保存/恢复默认后都能互相刷新
   const reloads = [];
+  mountWorkspacesCard(container);
   mountDataCard(container, reloads);
 
   // 已归属专用页的前缀（通用设置页不再重复展示）：
   // - tools.* / loop.* / escalation.*：工具页 / 审批与安全页 / 管理器与预算页
-  // - context.compaction.* / limits.* / memory.* / prompts.* / planning.* / judge.* / executor.*：管理器与预算等专用页
+  // - context.compaction.* / limits.* / memory.* / prompts.* / planning.* / executor.*：管理器与预算等专用页
   const ownedPrefixes = [
     "tools.",
+    "approvals.",
     "context.compaction.",
     "limits.",
     "memory.",
     "prompts.",
     "planning.",
-    "judge.",
     "executor.",
     "loop.",
     "escalation.",
@@ -54,6 +55,148 @@ export function mountSettings(root) {
   ]);
   renderSettingsSections(container, sections).then((reload) => reloads.push(reload));
   return () => {};
+}
+
+
+/// 工作空间绑定：实体文件夹 ↔ 工作空间（绑定即自动信任目录并生成 AGENTS.md）。
+function mountWorkspacesCard(container) {
+  const card = el("section", "card");
+  card.id = "workspace-bind-card";
+  card.append(el("h3", null, "工作空间（实体文件夹绑定）"));
+  card.append(
+    el(
+      "p",
+      "hint",
+      "绑定实体文件夹为工作空间：自动信任该目录（项目级 .wind-chalk 配置生效）、生成 AGENTS.md（说明系统角色与目录结构）。会话只能选择已绑定的工作空间；模型生成的文档默认落到 <工作空间>/sessions/<会话 id>/，按会话隔离。",
+    ),
+  );
+  const list = el("div", "rule-list");
+  const notice = el("div");
+  const form = el("form", "form-grid");
+  const nameInput = document.createElement("input");
+  nameInput.type = "text";
+  nameInput.placeholder = "工作空间名称（唯一，如 my-project）";
+  const pathInput = document.createElement("input");
+  pathInput.type = "text";
+  pathInput.placeholder = "点击「选择目录…」绑定实体文件夹";
+  pathInput.readOnly = true;
+  const pickButton = el("button", null, "选择目录…");
+  pickButton.type = "button";
+  const pathRow = el("div", "composer-actions");
+  pathRow.append(pathInput, pickButton);
+  const pathField = el("label", "field wide");
+  pathField.append(el("span", null, "实体文件夹"), pathRow);
+  const nameField = el("label", "field");
+  nameField.append(el("span", null, "名称 *"), nameInput);
+  const actions = el("div", "form-actions full");
+  const createButton = el("button", "primary", "绑定为工作空间");
+  createButton.type = "submit";
+  actions.append(createButton);
+  form.append(nameField, pathField, actions);
+  card.append(form, notice, list);
+  container.append(card);
+
+  pickButton.addEventListener("click", async () => {
+    const picked = await pickServerPath({ kind: "dir", title: "选择要绑定为工作空间的实体文件夹" });
+    if (picked) {
+      pathInput.value = picked;
+      if (!nameInput.value.trim()) {
+        const base = picked.replace(/\\/g, "/").split("/").filter(Boolean).pop() || "workspace";
+        nameInput.value = base;
+      }
+    }
+  });
+
+  async function load() {
+    list.textContent = "";
+    try {
+      const payload = await api.workspaces();
+      const workspaces = payload.workspaces ?? [];
+      if (workspaces.length === 0) {
+        list.append(el("div", "empty", "还没有绑定工作空间：选择实体文件夹并填写名称后点「绑定为工作空间」。"));
+        return;
+      }
+      for (const workspace of workspaces) {
+        const row = el("div", "rule-row");
+        const main = el("div", "rule-main");
+        const head = el("div", "rule-head");
+        head.append(
+          el("strong", null, workspace.name),
+          el("span", `badge ${workspace.exists ? "ok" : "running"}`, workspace.exists ? "目录存在" : "目录缺失"),
+          el("span", `badge ${workspace.trusted ? "ok" : ""}`, workspace.trusted ? "已信任" : "未信任"),
+          el("span", `badge ${workspace.has_agents_md ? "ok" : ""}`, workspace.has_agents_md ? "有 AGENTS.md" : "无 AGENTS.md"),
+        );
+        main.append(head);
+        main.append(el("div", "rule-detail", workspace.root_path));
+        const rowActions = el("div", "form-actions");
+        const refreshButton = el("button", null, "刷新信任 / AGENTS.md");
+        refreshButton.type = "button";
+        refreshButton.addEventListener("click", async () => {
+          try {
+            await api.updateWorkspace(workspace.id, { refresh: true });
+            showNotice(notice, "ok", `已刷新 ${workspace.name} 的信任与 AGENTS.md`);
+            await load();
+          } catch (error) {
+            showNotice(notice, "bad", describeError(error));
+          }
+        });
+        const renameButton = el("button", null, "重命名");
+        renameButton.type = "button";
+        renameButton.addEventListener("click", async () => {
+          const next = window.prompt("工作空间名称", workspace.name);
+          if (next === null || !next.trim()) return;
+          try {
+            await api.updateWorkspace(workspace.id, { name: next.trim() });
+            await load();
+          } catch (error) {
+            showNotice(notice, "bad", describeError(error));
+          }
+        });
+        const deleteButton = el("button", "danger", "解绑");
+        deleteButton.type = "button";
+        deleteButton.addEventListener("click", async () => {
+          if (!window.confirm(`确认解绑工作空间「${workspace.name}」？\n只解除绑定，不删除实体目录；已绑定会话的 workspace 字段会被清空。`)) {
+            return;
+          }
+          try {
+            await api.deleteWorkspace(workspace.id);
+            showNotice(notice, "ok", `已解绑 ${workspace.name}`);
+            await load();
+          } catch (error) {
+            showNotice(notice, "bad", describeError(error));
+          }
+        });
+        rowActions.append(refreshButton, renameButton, deleteButton);
+        main.append(rowActions);
+        row.append(main);
+        list.append(row);
+      }
+    } catch (error) {
+      showNotice(notice, "bad", `读取工作空间失败：${describeError(error)}`);
+    }
+  }
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const name = nameInput.value.trim();
+    const rootPath = pathInput.value.trim();
+    if (!name || !rootPath) {
+      showNotice(notice, "bad", "请填写名称并选择实体文件夹");
+      return;
+    }
+    try {
+      const payload = await api.createWorkspace({ name, root_path: rootPath });
+      const info = payload.workspace ?? {};
+      showNotice(notice, "ok", `已绑定工作空间「${info.name}」：已自动信任目录并生成 AGENTS.md`);
+      nameInput.value = "";
+      pathInput.value = "";
+      await load();
+    } catch (error) {
+      showNotice(notice, "bad", describeError(error));
+    }
+  });
+
+  load();
 }
 
 /// 配置导出 / 导入 / 预设 / 全部恢复默认（0.2.0）。`reloads`: 共享刷新回调数组。

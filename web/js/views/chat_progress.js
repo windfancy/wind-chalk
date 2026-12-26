@@ -26,11 +26,12 @@ export function describeProgress(topic, payload) {
     return clean.length > max ? `${clean.slice(0, max)}…` : clean;
   };
   switch (topic) {
-    case "plan.revised": {
-      const nodes = Array.isArray(payload.nodes) ? payload.nodes.length : 0;
+    case "execution.summary": {
+      const nodes = payload.nodes ?? [];
+      const failed = (payload.failed ?? 0) + (payload.skipped ?? 0);
       return {
-        level: "info",
-        text: `计划：${clip(payload.objective, 80)}（${nodes} 个节点${payload.reason ? `，${clip(payload.reason, 60)}` : ""}）`,
+        level: failed > 0 ? "bad" : "ok",
+        text: `计划汇总：共 ${payload.total ?? nodes.length} 个节点 · 完成 ${payload.done ?? 0} · 失败 ${payload.failed ?? 0} · 跳过 ${payload.skipped ?? 0}`,
       };
     }
     case "plan.task.status": {
@@ -40,18 +41,14 @@ export function describeProgress(topic, payload) {
         dispatched: "已下发",
         in_progress: "执行中",
         running: "执行中",
-        review: "待验收",
-        done: "已完成",
-        rejected: "已驳回",
+        done: "执行完成",
         failed: "失败",
         skipped: "已跳过",
-        superseded: "已废弃",
       };
-      const verdict = payload.verdict?.reason ? ` — ${clip(payload.verdict.reason, 160)}` : "";
       const reason = payload.reason ? `（${clip(payload.reason, 80)}）` : "";
       return {
-        level: status === "failed" || status === "rejected" ? "bad" : status === "done" ? "ok" : "info",
-        text: `节点 ${payload.task_id ?? "?"} → ${labels[status] ?? status}${reason}${verdict}`,
+        level: status === "failed" ? "bad" : status === "done" ? "ok" : "info",
+        text: `节点 ${payload.task_id ?? "?"} → ${labels[status] ?? status}${reason}`,
       };
     }
     case "execution.subagent.spawned": {
@@ -73,42 +70,17 @@ export function describeProgress(topic, payload) {
         text: `子代理 ${payload.subagent_id ?? payload.id ?? "?"} 结束：${payload.status ?? "?"}${summary}`,
       };
     }
-    case "eval.evaluation.result": {
-      const reason = payload.reason ? ` — ${clip(payload.reason, 220)}` : "";
-      return {
-        level: payload.passed ? "ok" : "bad",
-        text: `验收 ${payload.task_id ?? payload.criterion_id ?? "?"}：${payload.passed ? "通过" : "未通过"}${reason}`,
-      };
-    }
-    case "eval.feedback": {
-      return {
-        level: "warn",
-        text: `评估反馈：${clip(payload.text ?? "", 260)}`,
-      };
-    }
-    case "eval.goal.outcome": {
-      const outcome = payload.outcome ?? payload.status ?? "unknown";
-      const met = outcome === "met";
-      const failed = Array.isArray(payload.failed_nodes) && payload.failed_nodes.length > 0
-        ? `（失败节点：${payload.failed_nodes.join("、")}）`
-        : "";
-      const gaps = Array.isArray(payload.gaps) && payload.gaps.length > 0
-        ? `（gaps：${clip(payload.gaps.join("；"), 160)}）`
-        : "";
-      const loops = payload.loops > 0 ? `（重规划 ${payload.loops} 轮）` : "";
-      return {
-        level: met ? "ok" : "bad",
-        text: `目标结果：${met ? "达成" : "未达成"}${failed}${gaps}${loops}`,
-      };
+    case "system.report": {
+      return { level: "ok", text: `完成报告已生成：${clip(payload.conclusion, 160)}` };
     }
     case "system.done": {
       const outcome = payload.outcome ?? payload.status ?? "completed";
       if (outcome === "completed" && !payload.error) {
-        return { level: "ok", text: "运行完成" };
+        return { level: "ok", text: "运行完成（见上方完成报告）" };
       }
       return {
         level: "bad",
-        text: `运行未成功（${outcome}）${payload.error ? `：${clip(payload.error, 300)}` : ""}`,
+        text: `运行未成功（${outcome}，见上方完成报告）${payload.error ? `：${clip(payload.error, 300)}` : ""}`,
       };
     }
     case "system.notice": {

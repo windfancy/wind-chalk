@@ -13,6 +13,8 @@ const EVENT_LABELS = {
   "run.completed": "运行完成",
   "run.failed": "运行失败",
   "run.cancelled": "运行已取消",
+  "run.paused": "运行已暂停",
+  "run.budget_exhausted": "运行预算耗尽",
   "subagent.finished": "子代理结束",
   "approval.pending": "待审批",
   "question.pending": "待回答",
@@ -22,7 +24,7 @@ export function mountNotify(root) {
   const container = preparePage(
     root,
     "通知渠道",
-    "运行结束/失败、子代理结束、待审批、待回答时推送到 webhook、飞书或钉钉。可在「设置 → 通知」里全局开关与调整超时。",
+    "运行结束/失败/暂停/预算耗尽、子代理结束、待审批、待回答时推送到 webhook、飞书或钉钉。默认拦截指向私网/环回地址的 URL（需在「设置 → 通知」开启 notify.allow_private_urls 才允许本地推送）；密钥加密存储、API 不回显明文。",
   );
 
   // ---------------- 新增渠道 ----------------
@@ -48,8 +50,9 @@ export function mountNotify(root) {
   urlInput.type = "url";
   urlInput.placeholder = "https://...（webhook / 机器人地址）";
   const secretInput = document.createElement("input");
-  secretInput.type = "text";
-  secretInput.placeholder = "可选：webhook 会放进 x-wc-secret 请求头";
+  secretInput.type = "password";
+  secretInput.autocomplete = "new-password";
+  secretInput.placeholder = "可选：webhook 用于 HMAC-SHA256 签名（x-wc-signature），加密存储不回显";
   const eventsWrap = el("div", "composer-actions");
   const eventBoxes = [];
   for (const [event, label] of Object.entries(EVENT_LABELS)) {

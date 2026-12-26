@@ -11,7 +11,7 @@ import {
 } from "./chat_progress.js";
 import { createMessageView } from "./chat_messages.js";
 import { createSessionSidebar } from "./chat_sidebar.js";
-import { el, pickServerPath } from "./ui.js";
+import { describeError, el, pickServerPath } from "./ui.js";
 
 export function mountChat(root, options) {
   const view = {
@@ -29,6 +29,9 @@ export function mountChat(root, options) {
     stream: null,
     lastRunId: null,
     sessionCwd: null,
+    sessionWorkspaceId: null,
+    assetGroupIds: [],
+    assetGroupsInfo: [],
     hint: "",
     progress: [],
     runFeedback: null,
@@ -60,7 +63,15 @@ export function mountChat(root, options) {
   const planLink = document.createElement("a");
   planLink.textContent = "计划/证据";
   planLink.href = "#/";
-  planLink.title = "看计划节点、验收记录与证据";
+  planLink.title = "看计划节点执行状态、结果与证据";
+  const reportButton = document.createElement("button");
+  reportButton.type = "button";
+  reportButton.textContent = "补生成报告";
+  reportButton.title = "基于本会话已落库数据确定性生成一份完成报告";
+  const assetsLink = document.createElement("a");
+  assetsLink.textContent = "资产库";
+  assetsLink.href = "#/assets";
+  assetsLink.title = "全局资产库与资产组（与会话剥离，在资产管理页维护）";
   const channelLink = document.createElement("a");
   channelLink.textContent = "通道";
   channelLink.href = "#/";
@@ -68,7 +79,7 @@ export function mountChat(root, options) {
   const boardLink = document.createElement("a");
   boardLink.textContent = "任务白板";
   boardLink.href = "#/tasks";
-  boardLink.title = "任务白板：任务下发 / 状态 / 验收 + 多智能体监测";
+  boardLink.title = "任务白板：任务下发 / 状态 / 胶囊详情 + 多智能体监测";
   const replayLink = document.createElement("a");
   replayLink.textContent = "回放";
   replayLink.href = "#/";
@@ -78,7 +89,11 @@ export function mountChat(root, options) {
   cwdButton.type = "button";
   cwdButton.textContent = "工作目录";
   cwdButton.title = "查看 / 修改本会话的工作目录";
-  chatHead.append(title, runBadge, budgetBadge, cwdButton, cancelButton, planLink, boardLink, channelLink, replayLink);
+  const assetGroupButton = document.createElement("button");
+  assetGroupButton.type = "button";
+  assetGroupButton.textContent = "资产组";
+  assetGroupButton.title = "绑定本会话的资产组（授权组内资产）";
+  chatHead.append(title, runBadge, budgetBadge, cwdButton, assetGroupButton, cancelButton, reportButton, planLink, assetsLink, boardLink, channelLink, replayLink);
 
   const messageList = document.createElement("div");
   messageList.className = "messages";
@@ -257,6 +272,7 @@ export function mountChat(root, options) {
   async function loadSession(sessionId) {
     view.sessionId = sessionId;
     planLink.href = sessionId ? `#/plan/${encodeURIComponent(sessionId)}` : "#/";
+    assetsLink.href = "#/assets";
     boardLink.href = sessionId ? `#/tasks/${encodeURIComponent(sessionId)}` : "#/tasks";
     channelLink.href = sessionId ? `#/channel/${encodeURIComponent(sessionId)}` : "#/";
     view.lastRunId = null;
@@ -279,6 +295,9 @@ export function mountChat(root, options) {
 
     if (!sessionId) {
       title.textContent = "未选择会话";
+      view.assetGroupIds = [];
+      view.assetGroupsInfo = [];
+      renderAssetGroupButton();
       disconnectStream();
       return;
     }
@@ -288,6 +307,8 @@ export function mountChat(root, options) {
       const session = payload.session;
       title.textContent = session.title || session.id;
       view.sessionCwd = session.cwd || null;
+      view.sessionWorkspaceId = session.workspace_id ?? null;
+      await refreshAssetGroups();
       cwdButton.textContent = session.cwd
         ? `工作空间: ${String(session.cwd).split(/[\\/]/).filter(Boolean).pop() || session.cwd}`
         : "工作空间: 默认";
@@ -451,6 +472,10 @@ export function mountChat(root, options) {
         renderMessages();
         break;
       }
+      case "system.report": {
+        refreshMessages();
+        break;
+      }
       case "system.done": {
         view.running = false;
         const outcome = payload.outcome ?? payload.status ?? "completed";
@@ -485,25 +510,200 @@ export function mountChat(root, options) {
     }
   }
 
+  // ---------------- 资产组（会话授权） ----------------
+  function renderAssetGroupButton() {
+    if (!view.sessionId) {
+      assetGroupButton.textContent = "资产组";
+      assetGroupButton.title = "选择会话后绑定资产组（授权组内资产）";
+      return;
+    }
+    const ids = view.assetGroupIds ?? [];
+    const names = (view.assetGroupsInfo ?? []).map((group) => group.name).join("、");
+    assetGroupButton.textContent = ids.length ? `资产组: ${ids.length}` : "资产组: 未绑定";
+    assetGroupButton.title = ids.length
+      ? `已绑定资产组：${names}（点击修改；授权的资产见后台）`
+      : "本会话未绑定资产组（无授权资产）；点击绑定";
+  }
+
+  async function refreshAssetGroups() {
+    if (!view.sessionId) {
+      view.assetGroupIds = [];
+      view.assetGroupsInfo = [];
+      renderAssetGroupButton();
+      return;
+    }
+    try {
+      const payload = await api.sessionAssetGroups(view.sessionId);
+      view.assetGroupIds = payload.group_ids ?? [];
+      view.assetGroupsInfo = payload.groups ?? [];
+    } catch {
+      view.assetGroupIds = [];
+      view.assetGroupsInfo = [];
+    }
+    renderAssetGroupButton();
+  }
+
   // ---------------- 交互 ----------------
+  assetGroupButton.addEventListener("click", async () => {
+    if (!view.sessionId) {
+      setHint("先选择或新建一个会话");
+      return;
+    }
+    let groups = [];
+    try {
+      groups = (await api.assetGroups()).groups ?? [];
+    } catch (error) {
+      setHint(error.message);
+      return;
+    }
+    let boundIds = new Set();
+    try {
+      const current = await api.sessionAssetGroups(view.sessionId);
+      boundIds = new Set(current.group_ids ?? []);
+    } catch (error) {
+      setHint(error.message);
+      return;
+    }
+    const overlay = el("div", "modal-overlay");
+    const panel = el("div", "card modal-card");
+    panel.append(el("h3", null, "本会话的资产组（授权）"));
+    panel.append(
+      el(
+        "p",
+        "hint",
+        "勾选要授权给本会话的资产组：会话可用资产 = 所选组并集 ∪ 本会话新发现/登记的资产。资产与资产组在「资产管理」页维护（与会话剥离）。",
+      ),
+    );
+    const listBox = el("div", "rule-list modal-list");
+    const checks = [];
+    if (groups.length === 0) {
+      listBox.append(
+        el("div", "hint", "还没有资产组：请先到「资产管理」页创建资产组并加入资产。"),
+      );
+    }
+    for (const group of groups) {
+      const row = el("label", "asset-check-row");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = group.id;
+      box.checked = boundIds.has(group.id);
+      checks.push(box);
+      const text = el("span", "rule-main");
+      const head = el("span", "rule-head");
+      head.append(
+        el("strong", null, group.name),
+        el("span", "badge", `${group.asset_count ?? group.asset_ids?.length ?? 0} 个资产`),
+      );
+      text.append(head);
+      if (group.description) text.append(el("span", "hint", group.description));
+      row.append(box, text);
+      listBox.append(row);
+    }
+    panel.append(listBox);
+    const modalNotice = el("div", "hint");
+    const close = () => overlay.remove();
+    const modalActions = el("div", "form-actions");
+    const save = el("button", "primary", "保存绑定");
+    save.type = "button";
+    save.addEventListener("click", async () => {
+      try {
+        const ids = checks.filter((box) => box.checked).map((box) => box.value);
+        const payload = await api.setSessionAssetGroups(view.sessionId, ids);
+        view.assetGroupIds = payload.group_ids ?? [];
+        view.assetGroupsInfo = payload.groups ?? [];
+        renderAssetGroupButton();
+        setHint(
+          ids.length
+            ? `已绑定 ${ids.length} 个资产组（会话授权 ${payload.authorized_assets_count ?? 0} 个资产）`
+            : "已解绑全部资产组（本会话无授权资产）",
+        );
+        close();
+      } catch (error) {
+        modalNotice.textContent = describeError(error);
+        modalNotice.style.color = "var(--bad)";
+      }
+    });
+    const manage = el("button", null, "去资产管理");
+    manage.type = "button";
+    manage.addEventListener("click", () => {
+      close();
+      window.location.hash = "#/assets";
+    });
+    const cancel = el("button", null, "取消");
+    cancel.type = "button";
+    cancel.addEventListener("click", close);
+    modalActions.append(save, manage, cancel);
+    panel.append(modalNotice, modalActions);
+    overlay.append(panel);
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) close();
+    });
+    document.body.append(overlay);
+  });
+
   cwdButton.addEventListener("click", async () => {
     if (!view.sessionId) {
       setHint("先选择或新建一个会话");
       return;
     }
-    const picked = await pickServerPath({
-      kind: "dir",
-      title: "选择本会话的工作空间（项目）目录",
-    });
-    if (!picked) return;
+    let list = [];
     try {
-      const payload = await api.updateSessionCwd(view.sessionId, picked);
-      view.sessionCwd = payload.session?.cwd ?? null;
-      setHint(`工作空间目录：${view.sessionCwd || "默认"}`);
-      await loadSession(view.sessionId);
+      list = (await api.workspaces()).workspaces ?? [];
     } catch (error) {
       setHint(error.message);
+      return;
     }
+    // 只能选择已绑定的工作空间（不手书路径）
+    const overlay = el("div", "modal-overlay");
+    const panel = el("div", "card modal-card");
+    panel.append(el("h3", null, "本会话的工作空间"));
+    panel.append(
+      el("p", "hint", "会话目录只能选择已在「通用设置 → 工作空间」绑定的工作空间。绑定会自动信任目录并生成 AGENTS.md。"),
+    );
+    const listBox = el("div", "rule-list");
+    if (list.length === 0) {
+      listBox.append(el("div", "hint", "还没有绑定工作空间：请先到 通用设置 → 工作空间 绑定实体目录。"));
+    }
+    const close = () => overlay.remove();
+    const apply = async (workspaceId) => {
+      try {
+        const payload = await api.setSessionWorkspace(view.sessionId, workspaceId);
+        view.sessionCwd = payload.session?.cwd ?? null;
+        view.sessionWorkspaceId = payload.session?.workspace_id ?? null;
+        setHint(workspaceId ? `已绑定工作空间：${view.sessionCwd || ""}` : "已解绑工作空间");
+        close();
+        await loadSession(view.sessionId);
+      } catch (error) {
+        setHint(error.message);
+      }
+    };
+    for (const workspace of list) {
+      const row = el("div", "rule-row");
+      const main = el("div", "rule-main");
+      main.append(el("strong", null, workspace.name));
+      main.append(el("div", "hint", `${workspace.root_path}${workspace.trusted ? " · 已信任" : ""}${workspace.exists ? "" : " · 目录缺失"}`));
+      const bind = el("button", "primary", view.sessionWorkspaceId === workspace.id ? "当前" : "选择");
+      bind.type = "button";
+      bind.disabled = !workspace.exists;
+      bind.addEventListener("click", () => apply(workspace.id));
+      row.append(main, bind);
+      listBox.append(row);
+    }
+    panel.append(listBox);
+    const actions = el("div", "form-actions");
+    const unbind = el("button", null, "解绑工作空间");
+    unbind.type = "button";
+    unbind.addEventListener("click", () => apply(null));
+    const cancel = el("button", null, "取消");
+    cancel.type = "button";
+    cancel.addEventListener("click", close);
+    actions.append(unbind, cancel);
+    panel.append(actions);
+    overlay.append(panel);
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) close();
+    });
+    document.body.append(overlay);
   });
 
   attachButton.addEventListener("click", () => fileInput.click());
@@ -584,6 +784,24 @@ export function mountChat(root, options) {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();
       send();
+    }
+  });
+
+  reportButton.addEventListener("click", async () => {
+    if (!view.sessionId) {
+      setHint("请先选择会话");
+      return;
+    }
+    reportButton.disabled = true;
+    try {
+      await api.regenerateReport(view.sessionId);
+      setHint("已补生成完成报告");
+      await refreshMessages();
+      await refreshSessions();
+    } catch (error) {
+      setHint(error.message);
+    } finally {
+      reportButton.disabled = false;
     }
   });
 

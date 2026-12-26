@@ -26,15 +26,15 @@ export function createSubagentPanel({ state, refresh }) {
   subTitleField.append(el("span", null, "标题 *"), subTitleInput);
   const subRoleInput = document.createElement("input");
   subRoleInput.type = "text";
-  subRoleInput.placeholder = "executor / judge / researcher…";
+  subRoleInput.placeholder = "executor / researcher…";
   subRoleInput.value = "executor";
   const subRoleField = el("label", "field");
   subRoleField.append(el("span", null, "角色"), subRoleInput);
   const subAcceptanceInput = document.createElement("input");
   subAcceptanceInput.type = "text";
-  subAcceptanceInput.placeholder = "验收标准（可选）";
+  subAcceptanceInput.placeholder = "完成标准（可选）";
   const subAcceptanceField = el("label", "field");
-  subAcceptanceField.append(el("span", null, "验收标准"), subAcceptanceInput);
+  subAcceptanceField.append(el("span", null, "完成标准"), subAcceptanceInput);
   const subInstructionInput = document.createElement("textarea");
   subInstructionInput.rows = 3;
   subInstructionInput.placeholder = "给子代理的完整任务指令（目标 / 边界 / 完成标准）";
@@ -116,6 +116,33 @@ export function createSubagentPanel({ state, refresh }) {
         const channelLink = el("a", null, "查看子会话通道");
         channelLink.href = `#/channel/${encodeURIComponent(sub.child_session_id)}`;
         links.append(channelLink);
+      }
+      if (sub.status === "running" || sub.status === "queued") {
+        const steer = el("button", null, "纠偏");
+        steer.type = "button";
+        steer.addEventListener("click", async () => {
+          const message = window.prompt(`给子代理「${sub.name || id}」的纠偏/补充指令`, "");
+          if (!message || !message.trim()) return;
+          try {
+            await api.steerSubagent(id, message.trim());
+            showNotice(subNotice, "ok", `已发送纠偏指令给 ${sub.name || id}`);
+          } catch (error) {
+            showNotice(subNotice, "bad", describeError(error));
+          }
+        });
+        const cancel = el("button", "danger", "取消");
+        cancel.type = "button";
+        cancel.addEventListener("click", async () => {
+          try {
+            await api.cancelSubagent(id);
+            backdrop.remove();
+            showNotice(subNotice, "ok", `已取消 ${sub.name || id}`);
+            await refresh();
+          } catch (error) {
+            showNotice(subNotice, "bad", describeError(error));
+          }
+        });
+        links.append(steer, cancel);
       }
       modal.append(links);
       // 子代理的待审批 / 待回答（在父界面直接处理）
@@ -223,15 +250,28 @@ export function createSubagentPanel({ state, refresh }) {
       }
       const messages = payload.messages ?? [];
       modal.append(el("h4", null, `子会话最近消息（${messages.length}）`));
-      const msgList = el("div", "rule-list");
+      const msgList = el("div", "rule-list subagent-msg-list");
       for (const message of messages.slice(-20)) {
-        const content =
-          message.content?.text ??
-          (typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? {}));
-        const row = el("div", "rule-row");
+        let content = message.content;
+        if (typeof content === "string") {
+          try {
+            content = JSON.parse(content);
+          } catch {
+            content = { text: message.content };
+          }
+        }
+        const text = content?.text ?? "";
+        const calls = (content?.tool_calls ?? [])
+          .map((call) => `${call.name ?? "tool"}`)
+          .filter(Boolean);
+        const parts = [];
+        if (text) parts.push(String(text));
+        if (calls.length > 0) parts.push(`[工具调用] ${calls.join("、")}`);
+        const preview = parts.join(" ") || "（空消息）";
+        const row = el("div", "rule-row subagent-msg");
         row.append(
-          el("span", "tag", message.role),
-          el("div", "rule-detail", String(content).slice(0, 500)),
+          el("span", "tag", `${message.role}${message.agent_role ? `/${message.agent_role}` : ""}`),
+          el("div", "rule-detail", preview.length > 500 ? `${preview.slice(0, 500)}…` : preview),
         );
         msgList.append(row);
       }
@@ -258,9 +298,8 @@ export function createSubagentPanel({ state, refresh }) {
       return;
     }
     for (const sub of subagents) {
-      const card = el("div", `agent-card subagent-card status-${sub.status}`);
-      const head = el("div", "agent-head");
-      head.append(el("strong", null, sub.name));
+      const capsule = el("div", `subagent-capsule status-${sub.status}`);
+      const head = el("div", "task-capsule-head");
       head.append(
         el(
           "span",
@@ -268,57 +307,22 @@ export function createSubagentPanel({ state, refresh }) {
           subagentStatusLabel(sub.status),
         ),
       );
-      card.append(head);
-      card.append(el("div", "agent-chain", `id=${sub.id} · 角色=${sub.role} · 深度=${sub.depth}`));
-      card.append(
-        el(
-          "div",
-          "hint",
-          `创建 ${formatDateTime(sub.created_at)}${sub.started_at ? ` · 开始 ${formatDateTime(sub.started_at)}` : ""}${sub.ended_at ? ` · 结束 ${formatDateTime(sub.ended_at)}` : ""}`,
-        ),
-      );
-      if (sub.task_id) {
-        card.append(el("div", "hint", `关联任务：${sub.task_id}`));
-      }
-      if (sub.result_summary) {
-        card.append(el("div", "task-summary", `结果概要：${sub.result_summary}`));
-      }
-      if (sub.error) {
-        card.append(el("div", "task-review", `错误：${sub.error}`));
-      }
-      const actions = el("div", "task-actions");
-      const view = el("button", null, "查看过程");
-      view.type = "button";
-      view.addEventListener("click", () => openSubagentDetail(sub.id));
-      actions.append(view);
-      if (sub.status === "running" || sub.status === "queued") {
-        const steer = el("button", null, "纠偏");
-        steer.type = "button";
-        steer.addEventListener("click", async () => {
-          const message = window.prompt(`给子代理「${sub.name}」的纠偏/补充指令`, "");
-          if (!message || !message.trim()) return;
-          try {
-            await api.steerSubagent(sub.id, message.trim());
-            showNotice(subNotice, "ok", `已发送纠偏指令给 ${sub.name}`);
-          } catch (error) {
-            showNotice(subNotice, "bad", describeError(error));
-          }
-        });
-        const cancel = el("button", "danger", "取消");
-        cancel.type = "button";
-        cancel.addEventListener("click", async () => {
-          try {
-            await api.cancelSubagent(sub.id);
-            showNotice(subNotice, "ok", `已取消 ${sub.name}`);
-            await refresh();
-          } catch (error) {
-            showNotice(subNotice, "bad", describeError(error));
-          }
-        });
-        actions.append(steer, cancel);
-      }
-      card.append(actions);
-      subGrid.append(card);
+      head.append(el("strong", null, sub.name));
+      if (sub.role) head.append(el("span", "tag", sub.role));
+      const detail = el("button", "capsule-detail", "详情");
+      detail.type = "button";
+      detail.addEventListener("click", () => openSubagentDetail(sub.id));
+      head.append(detail);
+      capsule.append(head);
+      const meta = [
+        `id=${sub.id}`,
+        sub.task_id ? `任务=${sub.task_id}` : null,
+        sub.ended_at ? `结束 ${formatDateTime(sub.ended_at)}` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      capsule.append(el("div", "hint", meta));
+      subGrid.append(capsule);
     }
   }
 
@@ -364,7 +368,7 @@ export function createSubagentPanel({ state, refresh }) {
       subClearTask.hidden = false;
       subTitleInput.value = task.title;
       subAcceptanceInput.value = task.acceptance || "";
-      subInstructionInput.value = `完成任务：${task.title}（任务 id ${task.id}）。${task.description ? `\n说明：${task.description}` : ""}${task.acceptance ? `\n验收标准：${task.acceptance}` : ""}\n完成后把任务置为 review 并填写结果概要。`;
+      subInstructionInput.value = `完成任务：${task.title}（任务 id ${task.id}）。${task.description ? `\n说明：${task.description}` : ""}${task.acceptance ? `\n完成标准：${task.acceptance}` : ""}\n完成后输出结果概要并正常结束（系统会按执行终态自动落 done/failed）。`;
       subTitleInput.scrollIntoView();
       subTitleInput.focus();
       showNotice(subNotice, "ok", `已把任务「${task.title}」填入子代理派发表单，补全后点「派生子代理」`);
